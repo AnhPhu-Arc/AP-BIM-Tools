@@ -1,6 +1,7 @@
 # CAD Export multi-host compile qualification, not a release installer.
 # Run after v268-build-qualification.ps1, which reconstructs the exact tested source.
 # Outputs candidates and a truthful report; no unverified binary enters either MSI.
+param([switch]$KeepCandidates)
 $ErrorActionPreference='Stop'
 $root=(Get-Location).Path
 $work=Join-Path $env:RUNNER_TEMP 'ap268-build'
@@ -97,5 +98,5 @@ $report | Format-Table -AutoSize | Out-Host
 $report | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $out 'compile-matrix.csv')
 # Do not publish candidate DLLs, which may include third-party reference dependencies.
 # Keep compile reports and logs only.
-foreach($p in 'Revit','CAD'){Remove-Item (Join-Path $out $p) -Recurse -Force -ErrorAction SilentlyContinue}
+if(!$KeepCandidates){foreach($p in 'Revit','CAD'){Remove-Item (Join-Path $out $p) -Recurse -Force -ErrorAction SilentlyContinue}}
 if(@($report|Where-Object {$_.Compile -eq 'FAIL'}).Count){throw 'One or more target compiles failed. See compatibility logs. Existing installers remain baseline-only.'}
