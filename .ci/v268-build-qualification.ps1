@@ -109,6 +109,7 @@ $type=$loaded[2].GetType('CadSso.AcSmAcDbLayoutReference',$true)
 $types=@($type)+@($type.GetInterfaces())
 if(!(@($types|ForEach-Object {$_.GetMethods()}|Where-Object {$_.Name -eq 'SetName'}).Count)){throw 'Incomplete COM import: SetName not available'}
 Write-Host 'COM API check passed: AcSmAcDbLayoutReference.SetName'
+& (Join-Path $root '.ci\cad-export-ribbon-bootstrap.ps1') -CadExportRoot $module
 # Compile all three CAD modules.
 $revout=Join-Path $work 'Revit';$cadout=Join-Path $work 'Cad';$coreout=Join-Path $work 'Headless';$loaderout=Join-Path $work 'Loader'
 Copy-Item -LiteralPath (Join-Path $root 'global.json') -Destination (Join-Path $module 'global.json') -Force
