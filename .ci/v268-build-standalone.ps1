@@ -15,7 +15,7 @@ foreach($p in @($wix,$manifest,(Join-Path $rev 'AP.CadExport'),$cad,$head,$modul
 [xml]$addin = Get-Content -LiteralPath $manifest -Raw
 if($addin.RevitAddIns.AddIn.FullClassName -ne 'CadSheetExport.App' -or $addin.RevitAddIns.AddIn.Assembly -ne 'AP.CadExport\CadSheetExport.Revit.dll'){throw 'Unexpected CAD Export manifest'}
 # Assert independent ribbon initialization in CAD module (full AP DLL must not be required).
-$appSource = @(Get-ChildItem (Join-Path $module 'Revit') -Recurse -Filter '*.cs' -File | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match 'CreateRibbonTab' -and (Get-Content -LiteralPath $_.FullName -Raw) -match 'AP-GEN' })
+$appSource = @(Get-ChildItem (Join-Path $module 'Revit') -Recurse -Filter '*.cs' -File | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match 'CreateRibbonTab' -and (Get-Content -LiteralPath $_.FullName -Raw) -match '(?i)"AP[- ]?GEN"' })
 if(!$appSource.Count){throw 'Standalone ribbon initialization not verified: review CadSheetExport.App before shipping'}
 $appSource | ForEach-Object {Write-Host "Ribbon source: $($_.FullName)"}
 $refs=[Reflection.Assembly]::ReflectionOnlyLoadFrom((Join-Path $rev 'AP.CadExport\CadSheetExport.Revit.dll')).GetReferencedAssemblies()
