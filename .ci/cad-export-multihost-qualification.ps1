@@ -15,7 +15,17 @@ function Record($hostName,$runtime,$state,$detail){
 function Need($p){if(!(Test-Path -LiteralPath $p)){throw "Missing $p"};return (Resolve-Path -LiteralPath $p).Path}
 function Build($project,$tfm,$dest,$props,$log){
  New-Item -ItemType Directory -Force $dest | Out-Null
- $args=@('build',$project,'-c','Release','-o',$dest,("-p:TargetFramework="+$tfm),'-p:DeployAddin=false','-p:LaunchRevit=false')+$props
+ $obj=Join-Path $dest 'obj'
+ $obj=$obj.TrimEnd('\')+'\'
+ $common=@("-p:TargetFramework=$tfm","-p:TargetFrameworks=$tfm","-p:BaseIntermediateOutputPath=$obj","-p:MSBuildProjectExtensionsPath=$obj",'-p:DeployAddin=false','-p:LaunchRevit=false')+$props
+ Write-Host "Project: $project / $tfm"
+ Write-Host (Get-Content -LiteralPath $project -Raw)
+ # Delete stale legacy restore state; use an isolated restore graph per project and runtime.
+ $oldObj=Join-Path (Split-Path -Parent $project) 'obj'
+ if(Test-Path -LiteralPath $oldObj){Remove-Item -LiteralPath $oldObj -Recurse -Force}
+ & dotnet restore $project @common --force 2>&1 | ForEach-Object {"$_"} | Tee-Object -FilePath ($log+'.restore') | Out-Host
+ if($LASTEXITCODE -ne 0){throw "dotnet restore failed ($LASTEXITCODE); see $log.restore"}
+ $args=@('build',$project,'-c','Release','-o',$dest,'--no-restore')+$common
  & dotnet @args 2>&1 | ForEach-Object {"$_"} | Tee-Object -FilePath $log | Out-Host
  if($LASTEXITCODE -ne 0){throw "dotnet build failed ($LASTEXITCODE); see $log"}
 }
