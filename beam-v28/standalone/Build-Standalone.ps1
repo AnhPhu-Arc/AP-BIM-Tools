@@ -57,7 +57,7 @@ function Id([string]$prefix,[string]$key){
 }
 $top=Node $doc 'Wix' @{}
 # Unique UpgradeCode: must not upgrade/remove AP BIM Tools Full or CAD Export.
-$pkg=Node $top 'Package' @{Name='AP Beam Rebar 1.0.0 DEV01';Manufacturer='AP BIM Tools';Version='1.0.0';UpgradeCode='F52F1FF6-91DE-4E11-9923-772E27A7A4EE';Scope='perMachine'}
+$pkg=Node $top 'Package' @{Name='AP Beam Rebar 1.1.0 DEV02';Manufacturer='AP BIM Tools';Version='1.1.0';UpgradeCode='F52F1FF6-91DE-4E11-9923-772E27A7A4EE';Scope='perMachine'}
 $null=Node $pkg 'MajorUpgrade' @{AllowSameVersionUpgrades='yes';Schedule='afterInstallInitialize';DowngradeErrorMessage='A newer AP Beam Rebar is installed.'}
 $null=Node $pkg 'MediaTemplate' @{EmbedCab='yes'}
 $common=Node $pkg 'StandardDirectory' @{Id='CommonAppDataFolder'}
@@ -90,7 +90,7 @@ $feature=Node $pkg 'Feature' @{Id='BeamOnly';Title='AP Beam Rebar';Level='1'}
 foreach($id in $script:components){$null=Node $feature 'ComponentRef' @{Id=$id}}
 $wxs=Join-Path $work 'AP-Beam-Rebar-Standalone.wxs'
 $doc.Save($wxs)
-$out=Join-Path $root 'output\AP-Beam-Rebar-1.0.0-DEV01-Standalone.msi'
+$out=Join-Path $root 'output\AP-Beam-Rebar-1.1.0-DEV02-Standalone.msi'
 Invoke-Checked $wix @('build','-arch','x64','-o',$out,$wxs)
 $extract=Join-Path $work 'admin-extract'
 New-Item -ItemType Directory -Force $extract|Out-Null
@@ -107,6 +107,6 @@ foreach($e in $script:expected){
 }
 $script:expected|Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $root 'output\Beam-MSI-Payload.csv')
 $hash=(Get-FileHash -LiteralPath $out).Hash.ToLowerInvariant()
-"$hash  AP-Beam-Rebar-1.0.0-DEV01-Standalone.msi"|Set-Content -Encoding ASCII (Join-Path $root 'output\Beam-SHA256.txt')
+"$hash  AP-Beam-Rebar-1.1.0-DEV02-Standalone.msi"|Set-Content -Encoding ASCII (Join-Path $root 'output\Beam-SHA256.txt')
 Write-Host "Standalone MSI payload PASS: $out"
 'Standalone AP-STR button and payload compiled/verified; Revit startup and coexistence with Full require desktop test.'|Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
