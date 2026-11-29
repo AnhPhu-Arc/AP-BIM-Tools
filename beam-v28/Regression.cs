@@ -12,7 +12,7 @@ namespace APBeamV28
             var st=BeamRules.Stations(6600,50,1650,1650,100,200);
             Check(st.First()==50&&st.Last()==6550,"Mép đai");
             Check(st.Zip(st.Skip(1),(a,b)=>b-a).All(d=>d>0&&d<=200.001),"Bước và không trùng");
-            Check(st.Zip(st.Skip(1),(a,b)=>new{a,b}).Where(x=>x.b<=1650||x.a>=4950).All(x=>x.b-x.a<=100.001),"Vùng gối");
+            Check(st.Zip(st.Skip(1),(a,b)=>new{a,b}).Where(pair=>pair.b<=1650||pair.a>=4950).All(pair=>pair.b-pair.a<=100.001),"Vùng gối");
             rejected=false;try{BeamRules.Stations(1000,50,600,600,100,200);}catch(ArgumentException){rejected=true;}
             Check(rejected,"Phân vùng giao nhau phải bị chặn");
             Console.WriteLine("PASS: 6 geometry regression checks; no Revit runtime qualification.");
