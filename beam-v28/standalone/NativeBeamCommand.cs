@@ -87,6 +87,7 @@ namespace APBeamV28
             public int Count=1;
             public double Pitch;
             public List<Solid> Concrete;
+            public string Batch;
         }
         private sealed class Plan
         {
@@ -178,6 +179,7 @@ namespace APBeamV28
         private static void LongBar(Plan p,BarChoice bar,string role,double y,double z,double x0,double x1,double bendL,double bendR,List<Solid> solids)
         {
             var b=p.B;
+            if(x1<=x0)throw new ArgumentException("Chiều dài thép không dương: "+role);
             var pts=new List<XYZ>();
             // Explicit legs in local vertical plane, positive = upward; negative = downward.
             if(bendL!=0)pts.Add(b.P(x0,y,z+bendL));
@@ -224,7 +226,7 @@ namespace APBeamV28
             if(r==null)throw new InvalidOperationException("Revit không tạo được shape "+s.Role+". Kiểm tra Rebar Shape/Hook Type.");
             if(s.Count>1)r.GetShapeDrivenAccessor().SetLayoutAsNumberWithSpacing(s.Count,s.Pitch/Mm,true,true,true);
             var mark=r.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
-            if(mark!=null&&!mark.IsReadOnly)mark.Set("AP-BEAM-1.1 | "+s.Role);
+            if(mark!=null&&!mark.IsReadOnly)mark.Set("AP-BEAM-1.1 | "+s.Role+" | "+s.Batch);
             return r;
         }
         private static void CheckTie(Document doc,Spec s,Rebar r,double cover)
@@ -233,10 +235,12 @@ namespace APBeamV28
             doc.Regenerate();
             if(r.Quantity!=s.Count)throw new InvalidOperationException("Số lượng Rebar thực không khớp cấu hình.");
             if(s.Style!=RebarStyle.StirrupTie){
-                var actual=r.GetTransformedCenterlineCurves(false,false,false,MultiplanarOption.IncludeOnlyPlanarCurves,0);
+                for(int j=0;j<s.Count;j++){
+                var actual=r.GetTransformedCenterlineCurves(false,false,false,MultiplanarOption.IncludeOnlyPlanarCurves,j);
+                var translation=s.Normal*(j*s.Pitch/Mm);
                 if(actual.Count==0)throw new InvalidOperationException("Không đọc được hình học thanh.");
                 var ep0=actual[0].GetEndPoint(0);var ep1=actual.Last().GetEndPoint(1);
-                double err=Math.Min(ep0.DistanceTo(s.Points[0])+ep1.DistanceTo(s.Points.Last()),ep1.DistanceTo(s.Points[0])+ep0.DistanceTo(s.Points.Last()));
+                double err=Math.Min(ep0.DistanceTo(s.Points[0]+translation)+ep1.DistanceTo(s.Points.Last()+translation),ep1.DistanceTo(s.Points[0]+translation)+ep0.DistanceTo(s.Points.Last()+translation));
                 if(err>4/Mm)throw new InvalidOperationException("Vị trí hai đầu thanh bị Revit thay đổi: "+s.Role);
                 if(s.Concrete!=null){
                     foreach(var c in actual){
@@ -244,6 +248,7 @@ namespace APBeamV28
                         for(int i=0;i+1<points.Count;i++)if(points[i].DistanceTo(points[i+1])>doc.Application.ShortCurveTolerance&&!CoveredSegment(s.Concrete,points[i],points[i+1]))
                             throw new InvalidOperationException("Tim thép thực vượt bê tông: "+s.Role);
                     }
+                }
                 }
                 return;
             }
@@ -275,6 +280,24 @@ namespace APBeamV28
                 }
             }
             throw new InvalidOperationException("Dầm "+s.B.Host.Id+" / "+s.Role+": "+error.Message,error);
+        }
+        private static void GroupRows(Plan p)
+        {
+            var singles=p.Bars.Where(x=>x.Style==RebarStyle.Standard&&x.Count==1).ToList();
+            var processed=new HashSet<Spec>();
+            foreach(var s in singles){
+                if(processed.Contains(s))continue;
+                var matches=singles.Where(q=>!processed.Contains(q)&&q.Role==s.Role&&q.Type.Type.Id.Equals(s.Type.Type.Id)&&q.Points.Count==s.Points.Count
+                    &&q.Normal.DotProduct(s.Normal)>0.99999
+                    &&q.Points.Zip(s.Points,(a,b)=>a-b).All(d=>(d-s.Normal*d.DotProduct(s.Normal)).GetLength()<0.1/Mm)
+                    &&q.Points.Zip(s.Points,(a,b)=>(a-b).DotProduct(s.Normal)).All(d=>Math.Abs(d-(q.Points[0]-s.Points[0]).DotProduct(s.Normal))<0.1/Mm))
+                    .OrderBy(q=>q.Points[0].DotProduct(s.Normal)).ToList();
+                if(matches.Count<2){processed.Add(s);continue;}
+                double pitch=(matches[1].Points[0]-matches[0].Points[0]).DotProduct(s.Normal)*Mm;
+                if(pitch<=0.1||matches.Zip(matches.Skip(1),(a,b)=>(b.Points[0]-a.Points[0]).DotProduct(s.Normal)*Mm).Any(d=>Math.Abs(d-pitch)>0.1)){processed.Add(s);continue;}
+                var first=matches[0];first.Count=matches.Count;first.Pitch=pitch;
+                foreach(var m in matches){processed.Add(m);if(m!=first)p.Bars.Remove(m);}
+            }
         }
         private static void JoinMain(List<Plan> plans,Dictionary<ElementId,List<Solid>> supports,double c,double left,double right,double tl,double tr,double bl,double br,bool allowStep,double maxStep,double ratio)
         {
@@ -347,6 +370,114 @@ namespace APBeamV28
             v.Name="AP-DAM-"+b.Host.Id+"-"+(longView?"DOC":station.ToString("F0"))+"-"+Guid.NewGuid().ToString("N").Substring(0,6);
             v.Scale=scale;v.DetailLevel=ViewDetailLevel.Fine;return v;
         }
+        private sealed class SymbolChoice
+        {
+            public FamilySymbol Symbol;
+            public override string ToString(){return Symbol.FamilyName+": "+Symbol.Name;}
+        }
+        private static C.ComboBox Symbols(Document doc,C.Panel p,string label,BuiltInCategory cat)
+        {
+            p.Children.Add(new C.TextBlock{Text=label,Margin=new W.Thickness(0,6,0,1)});
+            var items=new FilteredElementCollector(doc).OfCategory(cat).WhereElementIsElementType().OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>()
+                .Select(x=>new SymbolChoice{Symbol=x}).OrderBy(x=>x.ToString()).ToList();
+            var cb=new C.ComboBox{ItemsSource=items,SelectedIndex=items.Count>0?0:-1};p.Children.Add(cb);return cb;
+        }
+        private static IEnumerable<Tuple<PlanarFace,Transform>> RefFaces(GeometryElement ge,Transform tx)
+        {
+            if(ge==null)yield break;
+            foreach(var go in ge){
+                var solid=go as Solid;if(solid!=null&&solid.Volume>1e-8){
+                    foreach(var f in solid.Faces){var pf=f as PlanarFace;if(pf!=null&&pf.Reference!=null)yield return Tuple.Create(pf,tx);}
+                }
+                var gi=go as GeometryInstance;
+                if(gi!=null)foreach(var f in RefFaces(gi.GetSymbolGeometry(),tx.Multiply(gi.Transform)))yield return f;
+            }
+        }
+        private static Reference FaceRef(Beam b,XYZ normal,double localCoord)
+        {
+            var faces=RefFaces(b.Host.get_Geometry(new Options{ComputeReferences=true,DetailLevel=ViewDetailLevel.Fine}),Transform.Identity);
+            return faces.Where(f=>f.Item2.OfVector(f.Item1.FaceNormal).Normalize().DotProduct(normal)>0.9999)
+                .Where(f=>Math.Abs((f.Item2.OfPoint(f.Item1.Origin)-b.O).DotProduct(normal)-localCoord)<2/Mm)
+                .Select(f=>f.Item1.Reference).FirstOrDefault();
+        }
+        private static bool Dim(Document doc,ViewSection view,Reference a,Reference b,XYZ p,XYZ q)
+        {
+            if(a==null||b==null)return false;
+            var refs=new ReferenceArray();refs.Append(a);refs.Append(b);
+            return doc.Create.NewDimension(view,Line.CreateBound(p,q),refs)!=null;
+        }
+        private static int Dimensions(Document doc,ViewSection view,Beam b,double station,bool longitudinal)
+        {
+            int made=0;double offset=120;
+            if(longitudinal){
+                if(Dim(doc,view,FaceRef(b,-b.U,-b.X0),FaceRef(b,b.U,b.X1),b.P(0,b.Width/2,-offset),b.P(b.Length,b.Width/2,-offset)))made++;
+            }else{
+                if(Dim(doc,view,FaceRef(b,-b.V,-b.Y0),FaceRef(b,b.V,b.Y1),b.P(station,0,-offset),b.P(station,b.Width,-offset)))made++;
+                if(Dim(doc,view,FaceRef(b,-XYZ.BasisZ,-b.Z0),FaceRef(b,XYZ.BasisZ,b.Z1),b.P(station,-offset,0),b.P(station,-offset,b.Height)))made++;
+            }
+            return made;
+        }
+        private static ViewSchedule Bbs(Document doc,string batch)
+        {
+            var schedule=ViewSchedule.CreateSchedule(doc,new ElementId(BuiltInCategory.OST_Rebar));
+            schedule.Name="AP-BBS-"+batch;
+            var def=schedule.Definition;var fields=def.GetSchedulableFields().ToList();
+            var comments=fields.FirstOrDefault(f=>f.ParameterId.Equals(new ElementId(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)));
+            if(comments==null)throw new InvalidOperationException("Schedule không có Comments để lọc nhóm thép AP.");
+            var field=def.AddField(comments);def.AddFilter(new ScheduleFilter(field.FieldId,ScheduleFilterType.Contains,batch));
+            foreach(string key in new[]{"REBAR_ELEM_BAR_MARK","REBAR_ELEM_BAR_DIAMETER","REBAR_BAR_DIAMETER","REBAR_ELEM_QUANTITY_OF_BARS","REBAR_ELEM_LENGTH","REBAR_ELEM_TOTAL_LENGTH","REBAR_ELEM_SHAPE"}){
+                BuiltInParameter bip;if(!Enum.TryParse(key,out bip))continue;
+                var id=new ElementId(bip);var f=fields.FirstOrDefault(x=>x.ParameterId.Equals(id));
+                if(f!=null&&!def.GetFieldOrder().Select(x=>def.GetField(x)).Any(x=>x.ParameterId.Equals(id)))def.AddField(f);
+            }
+            if(def.GetFieldOrder().Count<3)throw new InvalidOperationException("Không đủ trường Native Rebar Schedule.");
+            return schedule;
+        }
+        private static void PlaceOnSheet(Document doc,ViewSheet sheet,List<ViewSection> views,double reserveBottom)
+        {
+            var bounds=sheet.Outline;double margin=20/Mm,gap=15/Mm;
+            double minX=bounds.Min.U+margin,maxX=bounds.Max.U-margin,minY=bounds.Min.V+reserveBottom/Mm+margin,maxY=bounds.Max.V-margin;
+            if(maxX<=minX||maxY<=minY)throw new InvalidOperationException("Vùng đặt viewport không đủ trên khung tên.");
+            double x=minX,y=maxY,rowH=0;
+            foreach(var view in views){
+                if(!Viewport.CanAddViewToSheet(doc,sheet.Id,view.Id))throw new InvalidOperationException("Không thể đặt view lên sheet.");
+                var vp=Viewport.Create(doc,sheet.Id,view.Id,XYZ.Zero);doc.Regenerate();
+                var box=vp.GetBoxOutline();var label=vp.GetLabelOutline();
+                double l=Math.Min(box.MinimumPoint.X,label.MinimumPoint.X),r=Math.Max(box.MaximumPoint.X,label.MaximumPoint.X);
+                double b=Math.Min(box.MinimumPoint.Y,label.MinimumPoint.Y),t=Math.Max(box.MaximumPoint.Y,label.MaximumPoint.Y);
+                double w=r-l,h=t-b;
+                if(x+w>maxX){x=minX;y-=rowH+gap;rowH=0;}
+                if(x+w>maxX||y-h<minY)throw new InvalidOperationException("View không vừa khổ giấy. Chọn khung tên lớn hơn hoặc tỷ lệ nhỏ hơn.");
+                vp.SetBoxCenter(vp.GetBoxCenter()+new XYZ(x-l,y-t,0));doc.Regenerate();
+                x+=w+gap;rowH=Math.Max(rowH,h);
+            }
+        }
+        private static int TagGroups(Document doc,ViewSection view,Beam b,double station,bool longitudinal,FamilySymbol tag,List<Tuple<Spec,Rebar>> created)
+        {
+            int count=0;
+            var relevant=new List<Tuple<Spec,Rebar,XYZ>>();
+            foreach(var item in created){
+                var spec=item.Item1;var r=item.Item2;
+                if(!spec.B.Host.Id.Equals(b.Host.Id)&&!spec.Role.EndsWith("liên tục",StringComparison.Ordinal))continue;
+                if(spec.Role=="Con kê")continue;
+                var local=spec.Points.Select(p=>new{P=p,X=(p-b.O).DotProduct(b.U)*Mm-b.X0*Mm,Y=(p-b.O).DotProduct(b.V)*Mm-b.Y0*Mm,Z=(p.Z-b.O.Z-b.Z0)*Mm}).ToList();
+                if(local.Max(p=>p.X)<0||local.Min(p=>p.X)>b.Length)continue;
+                if(!longitudinal&&(local.Min(p=>p.X)>station+100||local.Max(p=>p.X)+Math.Abs(spec.Normal.DotProduct(b.U))*spec.Pitch*(spec.Count-1)<station-100))continue;
+                var pt=local.OrderBy(p=>Math.Abs(p.X-station)).First();
+                // Keep only groups actually crossing the cross-section or visible in longitudinal view.
+                if(r.get_BoundingBox(view)==null)continue;
+                relevant.Add(Tuple.Create(spec,r,b.P(longitudinal?Math.Max(0,Math.Min(b.Length,pt.X)):station,Math.Max(0,Math.Min(b.Width,pt.Y)),Math.Max(0,Math.Min(b.Height,pt.Z)))));
+            }
+            // One group per role/type in each section, avoids over-tagging same stirrup zones.
+            var chosen=relevant.GroupBy(x=>x.Item1.Role+"|"+x.Item1.Type.Type.Id).Select(g=>g.First()).ToList();
+            for(int i=0;i<chosen.Count;i++){
+                var item=chosen[i];var anchor=item.Item3;
+                XYZ head=longitudinal?b.P(b.Length*(i+1)/(chosen.Count+1),b.Width/2,b.Height+80):b.P(station,b.Width+110,b.Height*(i+1)/(chosen.Count+1));
+                var createdTag=IndependentTag.Create(doc,tag.Id,view.Id,new Reference(item.Item2),true,TagOrientation.Horizontal,anchor);
+                if(createdTag!=null){createdTag.TagHeadPosition=head;count++;}
+            }
+            return count;
+        }
         private static void Draw(Plan p,C.Canvas canvas)
         {
             canvas.Children.Clear();double factor=Math.Min(290/p.B.Width,245/p.B.Height),w=p.B.Width*factor,h=p.B.Height*factor;
@@ -361,7 +492,7 @@ namespace APBeamV28
                 double y=(start.DotProduct(p.B.V)-p.B.Y0)*Mm,z=(p.B.Z1-start.Z)*Mm;
                 double x0=(start.DotProduct(p.B.U)-p.B.X0)*Mm,x1=(end.DotProduct(p.B.U)-p.B.X0)*Mm;
                 if(x0<=p.B.Length/2&&x1>=p.B.Length/2){
-                    var d=s.Type.D*factor;var dot=new S.Ellipse{Width=d,Height=d,Fill=color};C.Canvas.SetLeft(dot,15+y*factor-d/2);C.Canvas.SetTop(dot,15+z*factor-d/2);canvas.Children.Add(dot);
+                    for(int j=0;j<s.Count;j++){var d=s.Type.D*factor;var dot=new S.Ellipse{Width=d,Height=d,Fill=color};C.Canvas.SetLeft(dot,15+(y+j*s.Pitch*s.Normal.DotProduct(p.B.V))*factor-d/2);C.Canvas.SetTop(dot,15+(z-j*s.Pitch*s.Normal.Z)*factor-d/2);canvas.Children.Add(dot);}
                 }
                 canvas.Children.Add(new S.Line{X1=15+x0*sx,X2=15+x1*sx,Y1=295+z/p.B.Height*55,Y2=295+z/p.B.Height*55,Stroke=color,StrokeThickness=1.2});
             }
@@ -428,7 +559,14 @@ namespace APBeamV28
                 var drawing=Page(tabs,"Bản vẽ");Head(drawing,"Tạo view Revit");
                 var views=Flag(drawing,"Tạo mặt cắt dọc và 3 mặt cắt ngang");
                 var scale=Field(drawing,"Tỷ lệ view","25");
-                drawing.Children.Add(new C.TextBlock{Text="Phiên bản này tạo ViewSection thực; chưa tự đặt Tag/Dimension/Sheet.",TextWrapping=W.TextWrapping.Wrap});
+                var dims=Flag(drawing,"Ghi kích thước theo mặt bê tông thật");
+                var tags=Flag(drawing,"Tag nhóm thép theo Family Type trong project");
+                var tagType=Symbols(doc,drawing,"Loại Rebar Tag",BuiltInCategory.OST_RebarTags);
+                var sheets=Flag(drawing,"Tạo sheet riêng từng dầm và đặt view");
+                var title=Symbols(doc,drawing,"Khung tên",BuiltInCategory.OST_TitleBlocks);
+                var prefix=Field(drawing,"Tiền tố số sheet","AP-DAM");var reserve=Field(drawing,"Chừa đáy khung tên trên giấy (mm)","55");
+                var bbs=Flag(drawing,"Tạo Native Rebar Schedule (BBS)");
+                drawing.Children.Add(new C.TextBlock{Text="Tag/Dim tự động cơ sở; nếu Family không phù hợp hoặc tham chiếu không hợp lệ sẽ báo, giữ nguyên thép đã tạo. Chưa có 6 layout preset hoàn chỉnh.",TextWrapping=W.TextWrapping.Wrap});
                 var right=new C.StackPanel{Margin=new W.Thickness(12,0,0,0)};C.Grid.SetColumn(right,1);grid.Children.Add(right);
                 var pick=new C.ComboBox{ItemsSource=beams.Select(b=>b.Host.Id+" — "+b.Width.ToString("F0")+"×"+b.Height.ToString("F0")).ToList(),SelectedIndex=0};right.Children.Add(new C.TextBlock{Text="Dầm đã chọn: "+beams.Count,FontWeight=W.FontWeights.Bold});right.Children.Add(pick);
                 var canvas=new C.Canvas{Width=370,Height=400,Background=M.Brushes.White,HorizontalAlignment=W.HorizontalAlignment.Left};right.Children.Add(canvas);
@@ -459,8 +597,8 @@ namespace APBeamV28
                         if(nTop2>0){if(g<Math.Max(dt,Bar(t2).D))throw new ArgumentException("Khoảng hở lớp trên nhỏ hơn đường kính.");topInner=zTop2-Bar(t2).D/2;}
                         if(nBottom2>0){if(g<Math.Max(db,Bar(b2).D))throw new ArgumentException("Khoảng hở lớp dưới nhỏ hơn đường kính.");bottomInner=zBottom2+Bar(b2).D/2;}
                         double ze=topInner-g-Bar(et).D/2,zm=bottomInner+g+Bar(eb).D/2;
-                        if(nExtra>0)topInner=ze-Bar(et).D/2;
-                        if(nMid>0)bottomInner=zm+Bar(eb).D/2;
+                        if(nExtra>0){if(g<Math.Max(nTop2>0?Bar(t2).D:dt,Bar(et).D))throw new ArgumentException("Hở lớp gia cường trên nhỏ hơn đường kính.");topInner=ze-Bar(et).D/2;}
+                        if(nMid>0){if(g<Math.Max(nBottom2>0?Bar(b2).D:db,Bar(eb).D))throw new ArgumentException("Hở lớp gia cường dưới nhỏ hơn đường kính.");bottomInner=zm+Bar(eb).D/2;}
                         if(topInner-bottomInner<Math.Max(25,new[]{dt,db,nTop2>0?Bar(t2).D:0,nBottom2>0?Bar(b2).D:0,nExtra>0?Bar(et).D:0,nMid>0?Bar(eb).D:0}.Max()))throw new ArgumentException("Không đủ chiều cao thông thủy giữa nhóm trên/dưới: "+b.Host.Id);
                         if(!supports.ContainsKey(b.Host.Id))supports[b.Host.Id]=continuous||left+rightLen+lt+rt+lb+rb>0?NearbySupports(doc,b):new List<Solid>();
                         var solids=new List<Solid>(supports[b.Host.Id]);solids.Add(b.Solid);
@@ -502,10 +640,10 @@ namespace APBeamV28
                             if(nTop2+nBottom2==0)throw new ArgumentException("Con kê chỉ hỗ trợ khi có lớp 2.");
                             double d=Bar(spacer).D,edge=c+t+d/2;
                             if(g+0.001<d)throw new ArgumentException("Đường kính con kê vượt hở giữa lớp.");
-                            double z=nBottom2>0?zb+db/2+d/2:zt-dt/2-d/2;
+                            var zs=new List<double>();if(nBottom2>0)zs.Add(zb+db/2+d/2);if(nTop2>0)zs.Add(zt-dt/2-d/2);
                             double begin=Math.Max(o,c+d/2),finish=b.Length-begin;
                             if(finish<begin)throw new ArgumentException("Không đủ chiều dài cho con kê.");
-                            for(double x=begin;x<=finish+0.001;x+=spacing){Add(p,Bar(spacer),"Con kê",XYZ.BasisZ,Points(b,x,edge,z,x,b.Width-edge,z));}
+                            foreach(double z in zs)for(double x=begin;x<=finish+0.001;x+=spacing){Add(p,Bar(spacer),"Con kê",XYZ.BasisZ,Points(b,x,edge,z,x,b.Width-edge,z));}
                         }
                         if(noTie.IsChecked!=true){
                             double s1=Pos(a1),s2=Pos(a2),f=Pos(frac,true);
@@ -532,6 +670,7 @@ namespace APBeamV28
                         }
                     }
                     if(continuous)JoinMain(plans,supports,c,left,rightLen,lt,rt,lb,rb,step.IsChecked==true,Pos(maxStep),Pos(slope));
+                    foreach(var p in plans)GroupRows(p);
                     return plans;
                 };
                 List<Plan> ready=null;
@@ -549,23 +688,51 @@ namespace APBeamV28
                 var existing=new FilteredElementCollector(doc).OfClass(typeof(Rebar)).Cast<Rebar>().Where(r=>hostIds.Contains(r.GetHostId())).ToList();
                 if(existing.Count>0 && (replace.IsChecked!=true||existing.Any(r=>!(r.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString()??"").StartsWith("AP-BEAM-1.1 | ",StringComparison.Ordinal))))
                     throw new InvalidOperationException("Dầm có thép cũ. Chỉ cho thay thế khi toàn bộ thép host được nhận diện là AP Beam; thép khác được bảo vệ.");
-                var created=new List<ElementId>();int viewCount=0;
+                var created=new List<ElementId>();var made=new List<Tuple<Spec,Rebar>>();int viewCount=0,dimCount=0,tagCount=0,sheetCount=0,scheduleCount=0;string docsError="";string batch=Guid.NewGuid().ToString("N").Substring(0,10);
                 using(var tx=new Transaction(doc,"AP Beam Rebar 1.1 – Native")){
                     tx.Start();
                     try{
                         if(existing.Count>0)doc.Delete(existing.Select(r=>r.Id).ToList());
-                        foreach(var p in ready)foreach(var spec in p.Bars){var r=CreateOne(doc,spec,p.C);created.Add(r.Id);}
-                        if(views.IsChecked==true){
-                            int vs=Qty(scale,1,200);
-                            var vt=new FilteredElementCollector(doc).OfClass(typeof(ViewFamilyType)).Cast<ViewFamilyType>().FirstOrDefault(v=>v.ViewFamily==ViewFamily.Section);
-                            if(vt==null)throw new InvalidOperationException("Không có ViewFamilyType Section.");
-                            foreach(var p in ready){Section(doc,vt,p.B,0,true,vs);viewCount++;foreach(double f in new[]{0.1,0.5,0.9}){Section(doc,vt,p.B,p.B.Length*f,false,vs);viewCount++;}}
-                        }
+                        foreach(var p in ready)foreach(var spec in p.Bars){spec.Batch=batch;var r=CreateOne(doc,spec,p.C);created.Add(r.Id);made.Add(Tuple.Create(spec,r));}
                         if(tx.Commit()!=TransactionStatus.Committed)throw new InvalidOperationException("Revit không commit giao dịch.");
                     }catch{if(tx.GetStatus()==TransactionStatus.Started)tx.RollBack();throw;}
                 }
+                if(views.IsChecked==true||sheets.IsChecked==true||dims.IsChecked==true||tags.IsChecked==true||bbs.IsChecked==true){
+                    using(var tx=new Transaction(doc,"AP Beam Rebar 1.1 – Documentation")){
+                        tx.Start();
+                        try{
+                            bool anyView=views.IsChecked==true||sheets.IsChecked==true||dims.IsChecked==true||tags.IsChecked==true;
+                            if(anyView){
+                                int vs=Qty(scale,1,200);
+                                var vt=new FilteredElementCollector(doc).OfClass(typeof(ViewFamilyType)).Cast<ViewFamilyType>().FirstOrDefault(v=>v.ViewFamily==ViewFamily.Section);
+                                if(vt==null)throw new InvalidOperationException("Không có ViewFamilyType Section.");
+                                foreach(var p in ready){
+                                    var list=new List<ViewSection>();var cuts=new[]{0.0,p.B.Length*0.1,p.B.Length*0.5,p.B.Length*0.9};
+                                    for(int i=0;i<cuts.Length;i++){
+                                        bool longitudinal=i==0;var v=Section(doc,vt,p.B,cuts[i],longitudinal,vs);list.Add(v);viewCount++;doc.Regenerate();
+                                        if(dims.IsChecked==true){
+                                            using(var st=new SubTransaction(doc)){st.Start();try{int n=Dimensions(doc,v,p.B,cuts[i],longitudinal);if(st.Commit()==TransactionStatus.Committed)dimCount+=n;}catch{if(st.GetStatus()==TransactionStatus.Started)st.RollBack();}}
+                                        }
+                                        if(tags.IsChecked==true){
+                                            var symbol=tagType.SelectedItem as SymbolChoice;
+                                            if(symbol==null)throw new InvalidOperationException("Chọn Rebar Tag Type.");
+                                            using(var st=new SubTransaction(doc)){st.Start();try{int n=TagGroups(doc,v,p.B,cuts[i],longitudinal,symbol.Symbol,made);if(st.Commit()==TransactionStatus.Committed)tagCount+=n;}catch{if(st.GetStatus()==TransactionStatus.Started)st.RollBack();}}
+                                        }
+                                    }
+                                    if(sheets.IsChecked==true){
+                                        var symbol=title.SelectedItem as SymbolChoice;if(symbol==null)throw new InvalidOperationException("Chọn khung tên.");
+                                        var sheet=ViewSheet.Create(doc,symbol.Symbol.Id);sheet.SheetNumber=prefix.Text.Trim()+"-"+p.B.Host.Id;sheet.Name="CHI TIẾT DẦM "+p.B.Host.Id;
+                                        doc.Regenerate();PlaceOnSheet(doc,sheet,list,Pos(reserve,true));sheetCount++;
+                                    }
+                                }
+                            }
+                            if(bbs.IsChecked==true){Bbs(doc,batch);scheduleCount++;}
+                            if(tx.Commit()!=TransactionStatus.Committed)throw new InvalidOperationException("Không commit bản vẽ.");
+                        }catch(Exception ex){if(tx.GetStatus()==TransactionStatus.Started)tx.RollBack();viewCount=dimCount=tagCount=sheetCount=scheduleCount=0;docsError="\nBản vẽ không tạo được: "+ex.Message;}
+                    }
+                }
                 ui.Selection.SetElementIds(created);
-                TaskDialog.Show("AP Beam Rebar","Đã tạo "+created.Count+" nhóm Native Rebar / "+ready.Sum(p=>p.Bars.Sum(b=>b.Count))+" thanh; "+viewCount+" view. Kiểm tra neo, móc và va chạm trong mô hình trước khi phát hành.");
+                TaskDialog.Show("AP Beam Rebar","Đã tạo "+created.Count+" nhóm Native Rebar / "+ready.Sum(p=>p.Bars.Sum(b=>b.Count))+" thanh; "+viewCount+" view, "+dimCount+" dim, "+tagCount+" tag, "+sheetCount+" sheet, "+scheduleCount+" BBS."+docsError+"\nKiểm tra neo, móc và va chạm trước khi phát hành.");
                 return Result.Succeeded;
             }catch(Autodesk.Revit.Exceptions.OperationCanceledException){return Result.Cancelled;}
             catch(Exception ex){message=ex.Message;return Result.Failed;}
