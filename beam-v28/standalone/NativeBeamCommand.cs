@@ -86,6 +86,7 @@ namespace APBeamV28
             public string Role;
             public int Count=1;
             public double Pitch;
+            public List<Solid> Concrete;
         }
         private sealed class Plan
         {
@@ -187,6 +188,7 @@ namespace APBeamV28
             if(bendL!=0&&!CoveredSegment(solids,pts[0],pts[1]))throw new ArgumentException("Chân neo trái nằm ngoài bê tông.");
             if(bendR!=0&&!CoveredSegment(solids,pts[pts.Count-2],pts.Last()))throw new ArgumentException("Chân neo phải nằm ngoài bê tông.");
             Add(p,bar,role,b.V,pts);
+            p.Bars.Last().Concrete=solids;
         }
         private static void Tie(Plan p,BarChoice bar,RebarHookType hook,string role,double station,double y0,double y1,double z0,double z1,int count=1,double pitch=0)
         {
@@ -204,20 +206,20 @@ namespace APBeamV28
                 yield return Tuple.Create(positions[i],j-i+1,step);i=j+1;
             }
         }
-        private static Rebar Make(Document doc,Spec s,bool mirror)
+        private static Rebar Make(Document doc,Spec s,int orientation)
         {
             IList<Curve> curves=s.Points.Zip(s.Points.Skip(1),(a,b)=>(Curve)Line.CreateBound(a,b)).ToList();
             Rebar r;
 #if REVIT2026PLUS
             using(var term=new BarTerminationsData(doc)){
                 if(s.Hook!=null){term.HookTypeIdAtStart=s.Hook.Id;term.HookTypeIdAtEnd=s.Hook.Id;}
-                term.TerminationOrientationAtStart=mirror?RebarTerminationOrientation.Left:RebarTerminationOrientation.Right;
-                term.TerminationOrientationAtEnd=mirror?RebarTerminationOrientation.Right:RebarTerminationOrientation.Left;
+                term.TerminationOrientationAtStart=(orientation&1)!=0?RebarTerminationOrientation.Left:RebarTerminationOrientation.Right;
+                term.TerminationOrientationAtEnd=(orientation&2)!=0?RebarTerminationOrientation.Right:RebarTerminationOrientation.Left;
                 r=Rebar.CreateFromCurves(doc,s.Style,s.Type.Type,s.B.Host,s.Normal,curves,term,true,true);
             }
 #else
             r=Rebar.CreateFromCurves(doc,s.Style,s.Type.Type,s.Hook,s.Hook,s.B.Host,s.Normal,curves,
-                mirror?RebarHookOrientation.Left:RebarHookOrientation.Right,mirror?RebarHookOrientation.Right:RebarHookOrientation.Left,true,true);
+                (orientation&1)!=0?RebarHookOrientation.Left:RebarHookOrientation.Right,(orientation&2)!=0?RebarHookOrientation.Right:RebarHookOrientation.Left,true,true);
 #endif
             if(r==null)throw new InvalidOperationException("Revit không tạo được shape "+s.Role+". Kiểm tra Rebar Shape/Hook Type.");
             if(s.Count>1)r.GetShapeDrivenAccessor().SetLayoutAsNumberWithSpacing(s.Count,s.Pitch/Mm,true,true,true);
@@ -228,16 +230,32 @@ namespace APBeamV28
         private static void CheckTie(Document doc,Spec s,Rebar r,double cover)
         {
             // Validate actual centerlines including hooks, not merely the input rectangle.
-            if(s.Style!=RebarStyle.StirrupTie)return;
             doc.Regenerate();
+            if(r.Quantity!=s.Count)throw new InvalidOperationException("Số lượng Rebar thực không khớp cấu hình.");
+            if(s.Style!=RebarStyle.StirrupTie){
+                var actual=r.GetTransformedCenterlineCurves(false,false,false,MultiplanarOption.IncludeOnlyPlanarCurves,0);
+                if(actual.Count==0)throw new InvalidOperationException("Không đọc được hình học thanh.");
+                var ep0=actual[0].GetEndPoint(0);var ep1=actual.Last().GetEndPoint(1);
+                double err=Math.Min(ep0.DistanceTo(s.Points[0])+ep1.DistanceTo(s.Points.Last()),ep1.DistanceTo(s.Points[0])+ep0.DistanceTo(s.Points.Last()));
+                if(err>4/Mm)throw new InvalidOperationException("Vị trí hai đầu thanh bị Revit thay đổi: "+s.Role);
+                if(s.Concrete!=null){
+                    foreach(var c in actual){
+                        var points=c.Tessellate();
+                        for(int i=0;i+1<points.Count;i++)if(points[i].DistanceTo(points[i+1])>doc.Application.ShortCurveTolerance&&!CoveredSegment(s.Concrete,points[i],points[i+1]))
+                            throw new InvalidOperationException("Tim thép thực vượt bê tông: "+s.Role);
+                    }
+                }
+                return;
+            }
             var b=s.B;var edge=(cover+s.Type.D/2)/Mm;double tol=1.5/Mm;
             foreach(int i in new[]{0,s.Count-1}.Distinct()){
-                var curves=r.GetCenterlineCurves(false,false,false,MultiplanarOption.IncludeOnlyPlanarCurves,i);
+                var curves=r.GetTransformedCenterlineCurves(false,false,false,MultiplanarOption.IncludeOnlyPlanarCurves,i);
                 if(curves.Count==0)throw new InvalidOperationException("Không đọc được hình học đai.");
+                double expectedX=(s.Points[0]-b.O).DotProduct(b.U)+i*s.Pitch/Mm;
                 foreach(var q in curves.SelectMany(c=>c.Tessellate())){
                     var v=q-b.O;
                     var y=v.DotProduct(b.V);var z=v.Z;var x=v.DotProduct(b.U);
-                    if(y<b.Y0+edge-tol||y>b.Y1-edge+tol||z<b.Z0+edge-tol||z>b.Z1-edge+tol||x<b.X0+edge-tol||x>b.X1-edge+tol)
+                    if(Math.Abs(x-expectedX)>tol||y<b.Y0+edge-tol||y>b.Y1-edge+tol||z<b.Z0+edge-tol||z>b.Z1-edge+tol||x<b.X0+edge-tol||x>b.X1-edge+tol)
                         throw new InvalidOperationException("Đai/móc vượt lớp bảo vệ: "+s.Role);
                 }
             }
@@ -245,11 +263,11 @@ namespace APBeamV28
         private static Rebar CreateOne(Document doc,Spec s,double cover)
         {
             Exception error=null;
-            foreach(bool mirror in s.Hook==null?new[]{false}:new[]{false,true}){
+            foreach(int orientation in s.Hook==null?new[]{0}:new[]{0,1,2,3}){
                 using(var st=new SubTransaction(doc)){
                     st.Start();
                     try{
-                        var r=Make(doc,s,mirror);
+                        var r=Make(doc,s,orientation);
                         CheckTie(doc,s,r,cover);
                         if(st.Commit()!=TransactionStatus.Committed)throw new InvalidOperationException("Không commit được nhóm thép.");
                         return r;
@@ -257,6 +275,63 @@ namespace APBeamV28
                 }
             }
             throw new InvalidOperationException("Dầm "+s.B.Host.Id+" / "+s.Role+": "+error.Message,error);
+        }
+        private static void JoinMain(List<Plan> plans,Dictionary<ElementId,List<Solid>> supports,double c,double left,double right,double tl,double tr,double bl,double br,bool allowStep,double maxStep,double ratio)
+        {
+            if(ratio<6)throw new ArgumentException("Tỷ số nhấn nhỏ hơn 6:1 không được hỗ trợ trong phiên bản này.");
+            var u=plans[0].B.U;var v=XYZ.BasisZ.CrossProduct(u).Normalize();
+            Func<Beam,double> start=b=>Math.Min(b.P(0,b.Width/2,0).DotProduct(u),b.P(b.Length,b.Width/2,0).DotProduct(u));
+            Func<Beam,double> end=b=>Math.Max(b.P(0,b.Width/2,0).DotProduct(u),b.P(b.Length,b.Width/2,0).DotProduct(u));
+            double mid=plans[0].B.P(0,plans[0].B.Width/2,0).DotProduct(v);
+            foreach(var p in plans){
+                if(Math.Abs(Math.Abs(p.B.U.DotProduct(u))-1)>1e-7||Math.Abs(p.B.P(0,p.B.Width/2,0).DotProduct(v)-mid)>1/Mm||Math.Abs(p.B.Width-plans[0].B.Width)>1)
+                    throw new ArgumentException("Chuỗi cần dầm đồng trục, cùng bề rộng. Không tự nối dầm lệch ngang hoặc rẽ nhánh.");
+            }
+            var ordered=plans.OrderBy(p=>start(p.B)).ToList();
+            for(int i=1;i<ordered.Count;i++){
+                double gap=(start(ordered[i].B)-end(ordered[i-1].B))*Mm;
+                if(gap<-1||gap>1500)throw new ArgumentException("Chuỗi bị chồng hoặc cách xa quá 1500 mm; không tự nối.");
+            }
+            var concrete=ordered.Select(p=>p.B.Solid).Concat(ordered.SelectMany(p=>supports[p.B.Host.Id])).Distinct().ToList();
+            foreach(bool top in new[]{true,false}){
+                string role=top?"Thép chủ trên":"Thép chủ dưới";
+                var rows=ordered.Select(p=>p.Bars.Where(s=>s.Role==role).OrderBy(s=>s.Points[0].DotProduct(v)).ToList()).ToList();
+                int n=rows[0].Count;
+                if(n==0||rows.Any(r=>r.Count!=n))throw new ArgumentException("Chuỗi không đồng nhất số lượng thép chủ.");
+                for(int k=0;k<n;k++){
+                    var bar=rows[0][k].Type;
+                    var ys=rows.Select(r=>r[k].Points[0].DotProduct(v)).ToArray();
+                    var zs=rows.Select(r=>r[k].Points[0].Z).ToArray();
+                    if(ys.Any(y=>Math.Abs(y-ys[0])>1/Mm))throw new ArgumentException("Tim thép lệch theo ngang.");
+                    double y0=ys[0],edge=(c+bar.D/2)/Mm;
+                    double x0=start(ordered[0].B)+(left>0?-left/Mm:edge),x1=end(ordered.Last().B)+(right>0?right/Mm:-edge);
+                    Func<double,double,XYZ> point=(x,z)=>u*x+v*y0+XYZ.BasisZ*z;
+                    var pts=new List<XYZ>();
+                    double legL=(top?-tl:bl)/Mm,legR=(top?-tr:br)/Mm;
+                    if(legL!=0)pts.Add(point(x0,zs[0]+legL));pts.Add(point(x0,zs[0]));
+                    for(int i=1;i<ordered.Count;i++){
+                        double dz=zs[i]-zs[i-1];
+                        if(Math.Abs(dz)<0.1/Mm)continue;
+                        if(!allowStep||Math.Abs(dz)*Mm>maxStep)throw new ArgumentException("Chênh cao thép vượt giới hạn nhấn hoặc chưa bật nhấn.");
+                        double prev=end(ordered[i-1].B),next=start(ordered[i].B);
+                        double center=(prev+next)/2,half=Math.Max((next-prev)/2,Math.Abs(dz)*ratio/2);
+                        double a=center-half,b=center+half;
+                        if(a<=start(ordered[i-1].B)+edge||b>=end(ordered[i].B)-edge||a<=pts.Last().DotProduct(u)+bar.D/Mm)
+                            throw new ArgumentException("Không đủ chiều dài cho đoạn nhấn.");
+                        pts.Add(point(a,zs[i-1]));pts.Add(point(b,zs[i]));
+                    }
+                    pts.Add(point(x1,zs.Last()));if(legR!=0)pts.Add(point(x1,zs.Last()+legR));
+                    // Test every complete bar path against connected concrete, plus lateral/vertical cover envelope.
+                    for(int i=0;i+1<pts.Count;i++){
+                        if(!CoveredSegment(concrete,pts[i],pts[i+1]))throw new ArgumentException("Chuỗi hoặc đoạn neo/nhấn vượt bê tông.");
+                        double safe=Math.Max(0,c+bar.D/2-1)/Mm;
+                        foreach(var off in new[]{v*safe,v*(-safe),XYZ.BasisZ*safe,XYZ.BasisZ*(-safe)})
+                            if(!CoveredSegment(concrete,pts[i]+off,pts[i+1]+off))throw new ArgumentException("Không đủ bao bê tông tại chuỗi/đoạn nhấn. Điều chỉnh neo hoặc chi tiết gối.");
+                    }
+                    Add(ordered[0],bar,role+" liên tục",v,pts);ordered[0].Bars.Last().Concrete=concrete;
+                }
+                for(int i=0;i<ordered.Count;i++)foreach(var spec in rows[i])ordered[i].Bars.Remove(spec);
+            }
         }
         private static ViewSection Section(Document doc,ViewFamilyType type,Beam b,double station,bool longView,int scale)
         {
@@ -317,7 +392,11 @@ namespace APBeamV28
                 var cover=Field(main,"Bảo vệ tới ngoài đai (mm)","25");var gap=Field(main,"Khoảng hở giữa lớp (mm)","30");
                 var t2=Choice(main,"Thép lớp 2 trên",types,18);var n2t=Field(main,"Số thanh lớp 2 trên (0 = tắt)","0");
                 var b2=Choice(main,"Thép lớp 2 dưới",types,18);var n2b=Field(main,"Số thanh lớp 2 dưới (0 = tắt)","0");
-                var anch=Page(tabs,"Neo");Head(anch,"Neo theo chiều dài được duyệt");
+                var anch=Page(tabs,"Neo / liên tục");Head(anch,"Neo theo chiều dài được duyệt");
+                var chain=Flag(anch,"Thép chủ chạy xuyên chuỗi dầm thẳng được chọn");
+                var step=Flag(anch,"Cho phép nhấn thép tại chỗ giật cấp");
+                var maxStep=Field(anch,"Chênh cốt tối đa được duyệt (mm)","50");
+                var slope=Field(anch,"Tỷ số chiều dài ngang / chênh cao của đoạn nhấn","6");
                 anch.Children.Add(new C.TextBlock{Text="0 = thanh kết thúc trong dầm; không mặc định là đủ neo. Giá trị dương kéo qua mặt gối, kiểm tra solid gối. Chân móc nhập độ dài thực, không phải tự tính TCVN.",TextWrapping=W.TextWrapping.Wrap});
                 var al=Field(anch,"Neo trái theo trục (mm)","0");var ar=Field(anch,"Neo phải theo trục (mm)","0");
                 var tl=Field(anch,"Chân neo trên trái, xuống (mm)","0");var tr=Field(anch,"Chân neo trên phải, xuống (mm)","0");
@@ -343,6 +422,9 @@ namespace APBeamV28
                 var locX=Field(special,"Tim giao theo chiều dài thông thủy (mm)","1000");
                 var locW=Field(special,"Bề rộng dầm phụ theo trục chính (mm)","200");
                 var locN=Field(special,"Số đai mỗi phía","5");var locA=Field(special,"Bước đai phụ (mm)","50");var locO=Field(special,"Cách mép dầm phụ (mm)","50");
+                var bent=Flag(special,"Tạo thép vai bò tại vị trí giao nhập ở trên");
+                var vb=Choice(special,"Đường kính vai bò",types,16);
+                var vn=Field(special,"Số thanh vai bò","2");var tail=Field(special,"Đoạn ngang neo mỗi bên (mm)","300");
                 var drawing=Page(tabs,"Bản vẽ");Head(drawing,"Tạo view Revit");
                 var views=Flag(drawing,"Tạo mặt cắt dọc và 3 mặt cắt ngang");
                 var scale=Field(drawing,"Tỷ lệ view","25");
@@ -352,13 +434,17 @@ namespace APBeamV28
                 var canvas=new C.Canvas{Width=370,Height=400,Background=M.Brushes.White,HorizontalAlignment=W.HorizontalAlignment.Left};right.Children.Add(canvas);
                 var status=new C.TextBlock{TextWrapping=W.TextWrapping.Wrap,Margin=new W.Thickness(0,8,0,8)};right.Children.Add(status);
                 var refresh=new C.Button{Content="Cập nhật cấu hình / xem mặt cắt",Padding=new W.Thickness(6)};right.Children.Add(refresh);
-                var approved=Flag(right,"Xác nhận cấu tạo, neo, nội lực đã được kỹ sư duyệt");
+                var approved=Flag(right,"Xác nhận dùng cấu tạo đã được kỹ sư duyệt");
+                var replace=Flag(right,"Tạo lại: chỉ thay thế thép AP Beam đã tạo");
                 var supports=new Dictionary<ElementId,List<Solid>>();
                 Func<List<Plan>> build=()=>{
                     double c=Pos(cover),g=Pos(gap),dt=Bar(top).D,db=Bar(bot).D,t=Bar(tie).D,o=Pos(offset);
                     if(c<15)throw new ArgumentException("Lớp bảo vệ dưới 15 mm: không hỗ trợ trong cấu hình này.");
                     int nTop=Qty(nt,2),nBottom=Qty(nb,2),nTop2=Qty(n2t),nBottom2=Qty(n2b),nExtra=Qty(net),nMid=Qty(neb),nWeb=Qty(wn,0,8);
                     double left=Pos(al,true),rightLen=Pos(ar,true),lt=Pos(tl,true),rt=Pos(tr,true),lb=Pos(bl,true),rb=Pos(br,true);
+                    bool continuous=chain.IsChecked==true;
+                    if(continuous&&beams.Count<2)throw new ArgumentException("Chọn ít nhất hai dầm trong chuỗi liên tục.");
+                    if(step.IsChecked==true&&!continuous)throw new ArgumentException("Nhấn thép yêu cầu chọn chuỗi dầm liên tục.");
                     if(left>4000||rightLen>4000)throw new ArgumentException("Neo vượt phạm vi tìm gối 4000 mm.");
                     if(g<25)throw new ArgumentException("Hở giữa lớp phải ít nhất 25 mm, còn cần kiểm tra đường kính.");
                     var hs=hook.SelectedItem as HookChoice;
@@ -376,20 +462,20 @@ namespace APBeamV28
                         if(nExtra>0)topInner=ze-Bar(et).D/2;
                         if(nMid>0)bottomInner=zm+Bar(eb).D/2;
                         if(topInner-bottomInner<Math.Max(25,new[]{dt,db,nTop2>0?Bar(t2).D:0,nBottom2>0?Bar(b2).D:0,nExtra>0?Bar(et).D:0,nMid>0?Bar(eb).D:0}.Max()))throw new ArgumentException("Không đủ chiều cao thông thủy giữa nhóm trên/dưới: "+b.Host.Id);
-                        if(!supports.ContainsKey(b.Host.Id))supports[b.Host.Id]=left+rightLen+lt+rt+lb+rb>0?NearbySupports(doc,b):new List<Solid>();
+                        if(!supports.ContainsKey(b.Host.Id))supports[b.Host.Id]=continuous||left+rightLen+lt+rt+lb+rb>0?NearbySupports(doc,b):new List<Solid>();
                         var solids=new List<Solid>(supports[b.Host.Id]);solids.Add(b.Solid);
                         Action<BarChoice,int,bool,double,string,double,double,double,double> row=(bar,n,isTop,z,role,x0,x1,bL,bR)=>{
                             foreach(double y in FitRow(b,c,t,bar,n,isTop))LongBar(p,bar,role,y,z,x0,x1,bL,bR,solids);
                         };
-                        row(Bar(top),nTop,true,zt,left>0?"Thép chủ trên / neo":"Thép chủ trên",left>0?-left:endT,rightLen>0?b.Length+rightLen:b.Length-endT,-lt,-rt);
-                        row(Bar(bot),nBottom,false,zb,"Thép chủ dưới",left>0?-left:endB,rightLen>0?b.Length+rightLen:b.Length-endB,lb,rb);
+                        row(Bar(top),nTop,true,zt,"Thép chủ trên",!continuous&&left>0?-left:endT,!continuous&&rightLen>0?b.Length+rightLen:b.Length-endT,continuous?0:-lt,continuous?0:-rt);
+                        row(Bar(bot),nBottom,false,zb,"Thép chủ dưới",!continuous&&left>0?-left:endB,!continuous&&rightLen>0?b.Length+rightLen:b.Length-endB,continuous?0:lb,continuous?0:rb);
                         if(nTop2>0)row(Bar(t2),nTop2,true,zTop2,"Thép lớp 2 trên",c+Bar(t2).D/2,b.Length-c-Bar(t2).D/2,0,0);
                         if(nBottom2>0)row(Bar(b2),nBottom2,false,zBottom2,"Thép lớp 2 dưới",c+Bar(b2).D/2,b.Length-c-Bar(b2).D/2,0,0);
                         if(nExtra>0){
                             double el=Pos(elt),er=Pos(ert),edge=c+Bar(et).D/2;
                             if(el+er>b.Length-2*edge)throw new ArgumentException("Hai vùng gia cường trên chồng nhau.");
-                            row(Bar(et),nExtra,true,ze,"Gia cường trên trái",left>0?-left:edge,edge+el,0,0);
-                            row(Bar(et),nExtra,true,ze,"Gia cường trên phải",b.Length-edge-er,rightLen>0?b.Length+rightLen:b.Length-edge,0,0);
+                            row(Bar(et),nExtra,true,ze,"Gia cường trên trái",!continuous&&left>0?-left:edge,edge+el,0,0);
+                            row(Bar(et),nExtra,true,ze,"Gia cường trên phải",b.Length-edge-er,!continuous&&rightLen>0?b.Length+rightLen:b.Length-edge,0,0);
                         }
                         if(nMid>0){double len=Pos(emb);if(len>b.Length-2*(c+Bar(eb).D/2))throw new ArgumentException("Gia cường dưới dài hơn vùng khả dụng.");row(Bar(eb),nMid,false,zm,"Gia cường dưới giữa",(b.Length-len)/2,(b.Length+len)/2,0,0);}
                         if(nWeb>0){
@@ -397,6 +483,19 @@ namespace APBeamV28
                             if(topInner-bottomInner<(nWeb+1)*(d+Math.Max(d,25)))throw new ArgumentException("Không đủ không gian thép hông.");
                             for(int i=1;i<=nWeb;i++){double z=bottomInner+(topInner-bottomInner)*i/(nWeb+1);
                                 foreach(var y in new[]{edge,b.Width-edge})LongBar(p,Bar(web),"Thép hông",y,z,c+d/2,b.Length-c-d/2,0,0,solids);}
+                        }
+                        if(bent.IsChecked==true){
+                            if(beams.Count!=1)throw new ArgumentException("Vai bò: chọn một dầm chính và nhập tọa độ giao, tránh áp cùng vị trí cho các dầm khác.");
+                            var bar=Bar(vb);double d=bar.D,x=Pos(locX),w=Pos(locW),leg=Pos(tail);
+                            double high=topInner-g-d/2,low=bottomInner+g+d/2;
+                            double dz=high-low;
+                            if(dz<Math.Max(4*d,40))throw new ArgumentException("Không đủ chiều cao bố trí vai bò.");
+                            double x0=x-w/2-dz-leg,x1=x+w/2+dz+leg;
+                            if(x0<c+d/2||x1>b.Length-c-d/2)throw new ArgumentException("Vai bò/neo vượt bê tông.");
+                            foreach(double y in FitRow(b,c,t,bar,Qty(vn,1,8),true)){
+                                Add(p,bar,"Vai bò 45°",b.V,Points(b,x0,y,high,x-w/2-dz,y,high,x-w/2,y,low,x+w/2,y,low,x+w/2+dz,y,high,x1,y,high));
+                                p.Bars.Last().Concrete=new List<Solid>{b.Solid};
+                            }
                         }
                         double spacing=Pos(sp,true);
                         if(spacing>0){
@@ -414,6 +513,7 @@ namespace APBeamV28
                             double l=Pos(zoneL,true),r=Pos(zoneR,true);if(l==0)l=b.Length*f;if(r==0)r=b.Length*f;
                             var stations=uniform.IsChecked==true?BeamRules.Stations(b.Length,o,o,o,s2,s2):BeamRules.Stations(b.Length,o,l,r,s1,s2);
                             if(local.IsChecked==true){
+                                if(beams.Count!=1)throw new ArgumentException("Đai dầm phụ: chỉ nhập tọa độ cho một dầm mỗi lần.");
                                 double x=Pos(locX),w=Pos(locW),a=Pos(locA),d=Pos(locO,true);int n=Qty(locN,1,50);
                                 var specialPos=new List<double>();
                                 for(int i=0;i<n;i++){specialPos.Add(x-w/2-d-i*a);specialPos.Add(x+w/2+d+i*a);}
@@ -431,10 +531,11 @@ namespace APBeamV28
                             }
                         }
                     }
+                    if(continuous)JoinMain(plans,supports,c,left,rightLen,lt,rt,lb,rb,step.IsChecked==true,Pos(maxStep),Pos(slope));
                     return plans;
                 };
                 List<Plan> ready=null;
-                Action update=()=>{try{ready=build();Draw(ready[Math.Max(0,pick.SelectedIndex)],canvas);status.Foreground=M.Brushes.DarkGreen;status.Text="Cấu hình: "+ready.Count+" dầm, "+ready.Sum(p=>p.Bars.Count)+" nhóm / "+ready.Sum(p=>p.Bars.Sum(b=>b.Count))+" thanh. Sẽ tạo Native Rebar. Kiểm tra hình học sơ bộ; không thay thế tính toán chịu lực và neo.";generate.IsEnabled=true;}catch(Exception ex){ready=null;canvas.Children.Clear();status.Foreground=M.Brushes.DarkRed;status.Text=ex.Message;generate.IsEnabled=false;}};
+                Action update=()=>{try{ready=build();Draw(ready[Math.Max(0,pick.SelectedIndex)],canvas);status.Foreground=M.Brushes.DarkGreen;status.Text="Cấu hình: "+ready.Count+" dầm, "+ready.Sum(p=>p.Bars.Count)+" nhóm / "+ready.Sum(p=>p.Bars.Sum(b=>b.Count))+" thanh. Sẽ tạo Native Rebar. Kiểm tra hình học sơ bộ; không thay thế tính toán chịu lực và neo.";generate.IsEnabled=true;}catch(Exception ex){ready=null;canvas.Children.Clear();status.Foreground=M.Brushes.DarkRed;status.Text=ex.Message;generate.IsEnabled=true;}};
                 bool create=false;
                 refresh.Click+=(o,e)=>update();pick.SelectionChanged+=(o,e)=>update();
                 generate.Click+=(o,e)=>{
@@ -445,12 +546,14 @@ namespace APBeamV28
                 update();win.ShowDialog();if(!create||ready==null)return Result.Cancelled;
                 // Refuse to overwrite any existing host reinforcement. No destructive rerun.
                 var hostIds=new HashSet<ElementId>(beams.Select(b=>b.Host.Id));
-                if(new FilteredElementCollector(doc).OfClass(typeof(Rebar)).Cast<Rebar>().Any(r=>hostIds.Contains(r.GetHostId())))
-                    throw new InvalidOperationException("Một hoặc nhiều dầm đã có Rebar. Không tự xóa thép cũ; chọn dầm trống hoặc dùng Undo trước khi chạy lại.");
+                var existing=new FilteredElementCollector(doc).OfClass(typeof(Rebar)).Cast<Rebar>().Where(r=>hostIds.Contains(r.GetHostId())).ToList();
+                if(existing.Count>0 && (replace.IsChecked!=true||existing.Any(r=>!(r.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString()??"").StartsWith("AP-BEAM-1.1 | ",StringComparison.Ordinal))))
+                    throw new InvalidOperationException("Dầm có thép cũ. Chỉ cho thay thế khi toàn bộ thép host được nhận diện là AP Beam; thép khác được bảo vệ.");
                 var created=new List<ElementId>();int viewCount=0;
                 using(var tx=new Transaction(doc,"AP Beam Rebar 1.1 – Native")){
                     tx.Start();
                     try{
+                        if(existing.Count>0)doc.Delete(existing.Select(r=>r.Id).ToList());
                         foreach(var p in ready)foreach(var spec in p.Bars){var r=CreateOne(doc,spec,p.C);created.Add(r.Id);}
                         if(views.IsChecked==true){
                             int vs=Qty(scale,1,200);
