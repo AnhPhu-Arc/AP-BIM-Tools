@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RevitAddIns>
+  <AddIn Type="Application">
+    <Name>AP Beam Rebar Standalone</Name>
+    <Assembly>AP.BeamRebar\AP.BeamRebar.dll</Assembly>
+    <AddInId>97D83715-F6BD-48A2-86C2-92D3B984B640</AddInId>
+    <FullClassName>APBeamV28.BeamApplication</FullClassName>
+    <VendorId>APBT</VendorId>
+    <VendorDescription>AP BIM Tools – independent beam rebar development module</VendorDescription>
+  </AddIn>
+</RevitAddIns>
