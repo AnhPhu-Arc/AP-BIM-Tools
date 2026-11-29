@@ -1,4 +1,4 @@
-name: AP Beam Rebar Standalone DEV01
+name: AP Beam Rebar Standalone DEV02
 on:
   workflow_dispatch:
   push:
@@ -23,9 +23,9 @@ jobs:
       - name: Upload standalone qualification files
         uses: actions/upload-artifact@v4
         with:
-          name: AP-Beam-Rebar-1.0.0-DEV01-Standalone
+          name: AP-Beam-Rebar-1.1.0-DEV02-Standalone
           path: |
-            output/AP-Beam-Rebar-1.0.0-DEV01-Standalone.msi
+            output/AP-Beam-Rebar-1.1.0-DEV02-Standalone.msi
             output/Beam-Compile-Matrix.csv
             output/Beam-MSI-Payload.csv
             output/Beam-SHA256.txt
