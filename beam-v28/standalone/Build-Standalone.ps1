@@ -30,7 +30,7 @@ foreach($y in 2023..2027){
   $dest=Join-Path $stage "$y\AP.BeamRebar"
   New-Item -ItemType Directory -Force $dest|Out-Null
   $obj=Join-Path $work "obj\$y"
-  Invoke-Checked 'dotnet' @('build',$project,'-c','Release','-o',$dest,"-p:TargetFramework=$tfm","-p:RevitYear=$y","-p:RevitPath=$ref","-p:BaseIntermediateOutputPath=$obj\","-p:MSBuildProjectExtensionsPath=$obj\")
+  Invoke-Checked 'dotnet' @('build',$project,'-c','Release','-o',$dest,"-p:TargetFramework=$tfm","-p:TargetFrameworks=$tfm","-p:RevitYear=$y","-p:RevitPath=$ref","-p:BaseIntermediateOutputPath=$obj\","-p:MSBuildProjectExtensionsPath=$obj\")
   $main=Join-Path $dest 'AP.BeamRebar.dll'
   if(!(Test-Path -LiteralPath $main)){throw "Missing build for $y"}
   if(@(Get-ChildItem -LiteralPath $dest -Recurse -File|Where-Object {$_.Name -match '^(RevitAPI(UI)?|AP\.BimTools|CadSheetExport.*)\.dll$'}).Count){throw "Disallowed standalone payload for $y"}
