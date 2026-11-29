@@ -1,0 +1,33 @@
+name: AP Beam Rebar Standalone DEV01
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/beam-rebar-standalone]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.110'
+      - name: Regression geometry
+        shell: powershell
+        run: dotnet run --project .\beam-v28\Regression.csproj -c Release
+      - name: Build and verify independent MSI
+        shell: powershell
+        run: '& ".\beam-v28\standalone\Build-Standalone.ps1"'
+      - name: Upload standalone qualification files
+        uses: actions/upload-artifact@v4
+        with:
+          name: AP-Beam-Rebar-1.0.0-DEV01-Standalone
+          path: |
+            output/AP-Beam-Rebar-1.0.0-DEV01-Standalone.msi
+            output/Beam-Compile-Matrix.csv
+            output/Beam-MSI-Payload.csv
+            output/Beam-SHA256.txt
+          if-no-files-found: error
+          retention-days: 90
