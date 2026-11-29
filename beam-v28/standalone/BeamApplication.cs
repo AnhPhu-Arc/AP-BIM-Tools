@@ -22,9 +22,9 @@ namespace APBeamV28
                     ?? app.CreateRibbonPanel(Tab, Panel);
                 if (panel.GetItems().Any(i => i.Name == "APBeamStandalone")) return Result.Succeeded;
                 var data = new PushButtonData("APBeamStandalone", "Thép\ndầm",
-                    typeof(BeamApplication).Assembly.Location, typeof(BeamPlanCommand).FullName);
-                data.ToolTip = "AP BEAM REBAR standalone – hình học và kiểm tra cấu hình (DEV01)";
-                data.LongDescription = "Bản phát triển độc lập, chưa tạo Native Rebar. Không thay đổi mô hình.";
+                    typeof(BeamApplication).Assembly.Location, typeof(NativeBeamCommand).FullName);
+                data.ToolTip = "AP BEAM REBAR standalone – tạo Native Rebar (1.1.0)";
+                data.LongDescription = "Bố trí thép dọc, gia cường, đai và mặt cắt. Cần nghiệm thu cấu tạo trước khi phát hành.";
                 data.LargeImage = Icon(32);
                 data.Image = Icon(16);
                 panel.AddItem(data);
