@@ -1,0 +1,126 @@
+name: Build AP Beam 2.8 DEV01 (not a production release)
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/beam-rebar-tcvn-v28]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.110'
+      - name: Extract AP-BIM Tools source bundle
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path '.\AP-BIM-Tools-v2.0-MSI-BuildReady.zip')) { throw 'AP-BIM-Tools-v2.0-MSI-BuildReady.zip was not found in repository root.' }
+          Remove-Item '.\_ap_source' -Recurse -Force -ErrorAction SilentlyContinue
+          Expand-Archive '.\AP-BIM-Tools-v2.0-MSI-BuildReady.zip' '.\_ap_source' -Force
+          Copy-Item '.\_ap_source\AP-BIM-Tools\*' '.\' -Recurse -Force
+
+          function Expand-GzipBase64([string]$inputPath, [string]$outputPath) {
+            $bytes = [Convert]::FromBase64String((Get-Content $inputPath -Raw).Trim())
+            $memory = New-Object IO.MemoryStream(,$bytes)
+            $gzip = New-Object IO.Compression.GzipStream($memory, [IO.Compression.CompressionMode]::Decompress)
+            $file = [IO.File]::Create($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($outputPath))
+            $gzip.CopyTo($file)
+            $file.Dispose(); $gzip.Dispose(); $memory.Dispose()
+          }
+
+          Expand-GzipBase64 '.\.ci\v21.patch.gz.b64' '.\.ci\v21.patch'
+          git apply --whitespace=nowarn '.\.ci\v21.patch'
+          Expand-GzipBase64 '.\.ci\v21-icons.ps1.gz.b64' '.\.ci\v21-icons.ps1'
+          & '.\.ci\v24-ribbon-fix.ps1' -Phase BeforeLegacyScripts
+          & '.\.ci\v21-icons.ps1'
+          & '.\.ci\fix-v211-icons.ps1'
+          & '.\.ci\v22-component-menu.ps1'
+          & '.\.ci\v22-icons.ps1'
+
+          $payloadB64 = (Get-Content '.\.ci\v23payload\part00.txt' -Raw) +
+                        (Get-Content '.\.ci\v23payload\part01.txt' -Raw) +
+                        (Get-Content '.\.ci\v23payload\part02.txt' -Raw) +
+                        (Get-Content '.\.ci\v23payload\part03.txt' -Raw) +
+                        (Get-Content '.\.ci\v23payload\part04.txt' -Raw)
+          $payloadBytes = [Convert]::FromBase64String(($payloadB64 -replace '\\s',''))
+          [IO.File]::WriteAllBytes((Join-Path (Get-Location).Path '.ci\v23-files.tar.gz'), $payloadBytes)
+          tar -xzf '.\.ci\v23-files.tar.gz' -C '.'
+          & '.\.ci\v24-ribbon-fix.ps1' -Phase AfterPayloadExtract
+          & '.\.ci\v23-fix.ps1'
+          & '.\.ci\v24-ribbon-fix.ps1' -Phase Finalize
+          & '.\.ci\v28-beam-stage.ps1'
+
+          $mainProject = '.\source\AP.BimTools\AP.BimTools.csproj'
+          [xml]$proj = Get-Content -LiteralPath $mainProject -Raw -Encoding UTF8
+          $pg = $proj.CreateElement('PropertyGroup')
+          foreach($kv in @(@('PublishAddin','true'),@('DeployAddin','false'),@('LaunchRevit','false'))) { $node=$proj.CreateElement($kv[0]); $node.InnerText=$kv[1]; [void]$pg.AppendChild($node) }
+          [void]$proj.DocumentElement.AppendChild($pg); $proj.Save((Resolve-Path -LiteralPath $mainProject).Path)
+          dotnet --info
+
+      - name: Run geometry regression tests
+        shell: powershell
+        run: dotnet run --project .\beam-v28\Regression.csproj -c Release
+
+      - name: Build Revit 2023
+        shell: powershell
+        run: dotnet build .\AP-BIM-Tools.slnx -c Release.R23 -p:DeployAddin=false -p:LaunchRevit=false
+
+      - name: Build Revit 2024
+        shell: powershell
+        run: dotnet build .\AP-BIM-Tools.slnx -c Release.R24 -p:DeployAddin=false -p:LaunchRevit=false
+
+      - name: Build Revit 2025
+        shell: powershell
+        run: dotnet build .\AP-BIM-Tools.slnx -c Release.R25 -p:DeployAddin=false -p:LaunchRevit=false
+
+      - name: Build Revit 2026
+        shell: powershell
+        run: dotnet build .\AP-BIM-Tools.slnx -c Release.R26 -p:DeployAddin=false -p:LaunchRevit=false
+
+      - name: Build Revit 2027
+        shell: powershell
+        run: dotnet build .\AP-BIM-Tools.slnx -c Release.R27 -p:DeployAddin=false -p:LaunchRevit=false
+
+
+      - name: Build CAD Export and unified MSI
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & '.\.ci\v268-build-qualification.ps1'
+
+      - name: Stage all CAD Export host versions for 2.7.0 RC
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & '.\.ci\v270-stage-multihost.ps1'
+
+      - name: Upload compatibility report (not a release)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AP-CAD-Export-Multihost-Compile-Report
+          path: |
+            output/compatibility/compile-matrix.csv
+            output/compatibility/*.log
+            output/compatibility/*.restore
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Build 2.8.0 Full DEV01
+        shell: powershell
+        run: '& ".\.ci\v280-build-full-dev.ps1"'
+
+      - name: Upload DEV01 candidate (NOT runtime qualified)
+        uses: actions/upload-artifact@v4
+        with:
+          name: AP-BIM-Tools-2.8.0-Full-DEV01
+          path: |
+            output/AP-BIM-Tools-2.8.0-Full-DEV01.msi
+            output/Full-280-DEV01-SHA256.txt
+          if-no-files-found: error
+          retention-days: 90
