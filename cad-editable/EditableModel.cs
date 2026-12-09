@@ -67,6 +67,8 @@ namespace CadSheetExport {
   }
   sealed class EditStats {
    public int Kept,Trimmed,Outside,Expanded;
+   public readonly Dictionary<string,int> NativeBoundary=new Dictionary<string,int>(StringComparer.Ordinal);
+   public void Note(Entity e){string k=e.GetType().Name;int n;NativeBoundary.TryGetValue(k,out n);NativeBoundary[k]=n+1;}
    public readonly List<ObjectId> Order=new List<ObjectId>();
    public string Sheet;
   }
@@ -80,6 +82,28 @@ namespace CadSheetExport {
   static Extents3d EditBounds(Entity e){
    try{return e.GeometricExtents;}
    catch(Autodesk.AutoCAD.Runtime.Exception ex){throw new System.Exception("Cannot measure editable "+e.GetType().Name+" | "+e.Handle,ex);}
+  }
+  static Extents3d ClassificationBounds(Entity e){
+   // MText's formatted text box is more informative than its nominal column width.
+   // Keep GeometricExtents for final spacing; never resize or rewrite the text.
+   var text=e as MText;
+   if(text!=null&&!text.BackgroundFill){
+    try{
+     var pts=text.GetBoundingPoints();
+     if(pts.Count>=4){
+      var e0=new Extents3d(pts[0],pts[0]);foreach(Point3d p in pts)e0.AddPoint(p);
+      if(e0.MaxPoint.X-e0.MinPoint.X>1e-9&&e0.MaxPoint.Y-e0.MinPoint.Y>1e-9){
+       // Only use actual formatted bounds to recognize containment; never
+       // discard text based solely on a reduced extent.
+       return e0;
+      }
+     }
+    }catch(Autodesk.AutoCAD.Runtime.Exception){}
+   }
+   return EditBounds(e);
+  }
+  static void KeepBoundaryNative(Entity e,Transaction tr,EditStats stats){
+   RepairEditableRaster(e,tr);stats.Note(e);stats.Kept++;stats.Order.Add(e.ObjectId);
   }
   static bool EditVisible(Entity e,Transaction tr){
    var layer=(LayerTableRecord)tr.GetObject(e.LayerId,OpenMode.ForRead);
@@ -234,8 +258,9 @@ namespace CadSheetExport {
     var clip=ReadSheetClip(br,tr);
     if(clip!=null&&clip.Definition.Enabled)throw new System.Exception("Nested source XCLIP cannot safely be removed | "+br.Handle);
     if(HasAttributes(br,tr)){
-     if(relation!=1)throw new System.Exception("Attributed/dynamic block crosses viewport; cannot retain attributes and trim without conversion | "+br.Handle);
-     CheckUnclippedBlock(br,tr,new HashSet<ObjectId>(),0);stats.Kept++;stats.Order.Add(id);return;
+     CheckUnclippedBlock(br,tr,new HashSet<ObjectId>(),0);
+     if(relation!=1){KeepBoundaryNative(br,tr,stats);return;}
+     stats.Kept++;stats.Order.Add(id);return;
     }
     foreach(var child in ExpandEditBlock(db,tr,model,br,stats))EditPhysicalEntity(db,tr,model,child,boundary,stats,depth+1);
     return;
@@ -245,9 +270,15 @@ namespace CadSheetExport {
    if(relation==1){RepairEditableRaster(e,tr);stats.Kept++;stats.Order.Add(id);return;}
    var curve=e as Curve;
    if(curve!=null){TrimEditCurve(curve,boundary,model,tr,stats);return;}
-   // Native object semantics are more important than silently degrading the drawing.
-   // Crossing Text, Hatch, Dimension, raster, etc. need an explicit conversion policy.
-   throw new System.Exception("Object intersects viewport boundary; native type cannot be guaranteed: "+e.GetType().Name+" | "+e.Handle);
+   // Indivisible native objects stay whole instead of aborting or silently
+   // losing text, dimensions, hatch or attribute semantics. The final sheet
+   // envelope is measured again before placement; report all such decisions.
+   if(e is MText && boundary.Classify(ClassificationBounds(e))==1 && relation!=1){
+    // Still record this conservative overflow: full geometric extent can be
+    // larger than the visible glyph bounds.
+    KeepBoundaryNative(e,tr,stats);return;
+   }
+   KeepBoundaryNative(e,tr,stats);
   }
   static void EditPaperEntity(Entity e,Transaction tr,EditStats stats){
    if(!e.Visible){e.Erase();stats.Outside++;return;}
@@ -283,7 +314,9 @@ namespace CadSheetExport {
   static void MergeEditable(List<SheetItem> sheets,string path,DwgVersion version,int columns,double gap,Action<string> say,Dictionary<string,Extents3d> frames,Dictionary<string,Extents3d> envelopes,Dictionary<string,Point2d[]> clips){
    if(sheets.Count==0||frames==null||envelopes==null||clips==null)throw new System.Exception("Editable Model inputs missing");
    CheckGridMath();
-   var grid=new FrameGrid(sheets.Select(s=>frames[s.FinalDwg]).ToArray(),columns,gap,sheets.Select(s=>envelopes[s.FinalDwg]).ToArray());
+   var measured=sheets.Select(s=>envelopes[s.FinalDwg]).ToArray();
+   var sheetObjects=new List<List<ObjectId>>();
+   var frameList=sheets.Select(s=>frames[s.FinalDwg]).ToArray();
    var used=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
    var expected=new Dictionary<string,EditRecord>(StringComparer.OrdinalIgnoreCase);
    using(var target=new Database(true,true)){
@@ -296,8 +329,7 @@ namespace CadSheetExport {
        var ids=EditDrawOrder(sm,st);
        if(ids.Count==0)throw new System.Exception("Empty projected sheet");
        if(i==0)target.Insunits=src.Insunits;
-       var shift=Matrix3d.Displacement(grid.Insert(i)-Point3d.Origin);
-       var envelope=ShiftEnvelope(grid.Envelopes[i],shift);
+       // First process in original paper coordinates; place only after all final extents are known.
        InDb(target,()=>{using(var dt=target.TransactionManager.StartTransaction()){
         var bt=(BlockTable)dt.GetObject(target.BlockTableId,OpenMode.ForRead);
         var ms=(BlockTableRecord)dt.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
@@ -311,7 +343,6 @@ namespace CadSheetExport {
          if(e==null||!e.OwnerId.Equals(ms.ObjectId))throw new System.Exception("Invalid direct Model clone");
          var oldbr=original as BlockReference;Point2d[] points=null;string name=null;
          if(oldbr!=null)name=((BlockTableRecord)st.GetObject(oldbr.BlockTableRecord,OpenMode.ForRead)).Name;
-         EditTransform(e,shift,dt);
          if(name!=null&&clips.TryGetValue(name,out points)){
           if(!used.Add(name))throw new System.Exception("Repeated viewport projection "+name);
           var br=(BlockReference)e;
@@ -326,16 +357,34 @@ namespace CadSheetExport {
         var order=(DrawOrderTable)dt.GetObject(ms.DrawOrderTableId,OpenMode.ForWrite);
         order.MoveToTop(new ObjectIdCollection(stats.Order.ToArray()));
         foreach(ObjectId id in stats.Order){
-         var e=EditEntity(dt,id,OpenMode.ForRead);CheckWithinEnvelope(e,envelope);
-         string handle=e.Handle.ToString();expected.Add(handle,new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope});
+         var e=EditEntity(dt,id,OpenMode.ForRead);measured[i].AddExtents(EditBounds(e));
         }
         dt.Commit();
        }});
       }
+      sheetObjects.Add(new List<ObjectId>(stats.Order));
+      if(stats.NativeBoundary.Count>0)say("EDITABLE NATIVE RETAINED | "+sheet.Number+" | "+string.Join(", ",stats.NativeBoundary.OrderBy(k=>k.Key).Select(k=>k.Key+"="+k.Value)));
       say("EDITABLE SHEET "+sheet.Number+" | row="+(i/columns+1)+" | col="+(i%columns+1)+" | native="+stats.Kept+" | trimmed="+stats.Trimmed+" | outside="+stats.Outside+" | expanded="+stats.Expanded);
      }catch(System.Exception ex){throw new System.Exception("EDITABLE MODEL | "+sheet.Number+" | "+ex.Message,ex);}
     }
     if(used.Count!=clips.Count)throw new System.Exception("Editable viewport count mismatch "+used.Count+" / "+clips.Count);
+    // FrameGrid uses the measured extents of the actual editable entities,
+    // including whole annotations crossing a viewport. No XCLIP wrapper.
+    var grid=new FrameGrid(frameList,columns,gap,measured);
+    for(int i=0;i<sheets.Count;i++){
+     var shift=Matrix3d.Displacement(grid.Insert(i)-Point3d.Origin);
+     var envelope=ShiftEnvelope(grid.Envelopes[i],shift);
+     InDb(target,()=>{using(var dt=target.TransactionManager.StartTransaction()){
+      foreach(var id in sheetObjects[i]){
+       var e=EditEntity(dt,id,OpenMode.ForWrite);
+       if(e==null)throw new System.Exception("Missing editable entity during placement");
+       EditTransform(e,shift,dt);CheckWithinEnvelope(e,envelope);
+       string handle=e.Handle.ToString();expected.Add(handle,new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope});
+      }
+      dt.Commit();
+     }});
+     say("EDITABLE PLACED "+sheets[i].Number+" | "+grid.Insert(i)+" | envelope="+envelope);
+    }
     // Remove unreferenced generated block definitions. The ordinary symbol and
     // title-block definitions remain usable. Do not purge arbitrary user styles.
     InDb(target,()=>{using(var tr=target.TransactionManager.StartTransaction()){
@@ -369,9 +418,25 @@ namespace CadSheetExport {
     var text=new DBText{Position=new Point3d(10,10,0),Height=2,TextString="AP native text"};var tid=ms.AppendEntity(text);tr.AddNewlyCreatedDBObject(text,true);
     EditPhysicalEntity(db,tr,ms,tid,clip,stats,0);
     if(text.IsErased||text.TextString!="AP native text"||!stats.Order.Contains(tid))throw new System.Exception("Editable native Text lost");
+    var mt=new MText{Location=new Point3d(90,75,0),TextHeight=4,Width=80,Contents="NATIVE MTEXT MUST REMAIN EDITABLE",ColorIndex=5};
+    var mid=ms.AppendEntity(mt);tr.AddNewlyCreatedDBObject(mt,true);
+    var me=EditBounds(mt);
+    if(clip.Classify(me)!=0)throw new System.Exception("MText fixture did not cross boundary: "+me);
+    EditPhysicalEntity(db,tr,ms,mid,clip,stats,0);
+    if(mt.IsErased||mt.Contents.IndexOf("NATIVE MTEXT",StringComparison.Ordinal)<0||mt.ColorIndex!=5||!stats.NativeBoundary.ContainsKey("MText"))throw new System.Exception("Crossing MText lost native type/content/properties");
+    var outside=new DBText{Position=new Point3d(500,500,0),Height=2,TextString="outside"};
+    var outsideId=ms.AppendEntity(outside);tr.AddNewlyCreatedDBObject(outside,true);
+    EditPhysicalEntity(db,tr,ms,outsideId,clip,stats,0);
+    if(!outside.IsErased)throw new System.Exception("Outside annotation must not be exported");
+    // A retained object may extend outside its original sheet frame;
+    // recompute both horizontal and vertical clearance from final bounds.
+    var frame=new Extents3d(new Point3d(0,0,0),new Point3d(100,100,0));
+    var env=frame;env.AddExtents(EditBounds(mt));
+    var g=new FrameGrid(new[]{frame,frame,frame,frame},2,10,new[]{env,frame,frame,frame});
+    if(g.X[1]-g.X[0]<env.MaxPoint.X+10-1e-6)throw new System.Exception("Retained MText envelope spacing failed");
     tr.Abort(); // fixture never changes project drawings
    }});
-   say("PASS: physical line trim, property and editable text fixture");
+   say("PASS: physical line trim, native crossing MText, outside text and measured envelope fixture");
   }
  }
 }
