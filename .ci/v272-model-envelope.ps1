@@ -102,6 +102,18 @@ var envelopeList=new List<Extents3d>();
    var grid=new FrameGrid(frameList.ToArray(),columns,gap,envelopeList.ToArray());
 '@
 $helpers=@'
+  static void AddSheetEnvelopeClip(BlockReference block,Transaction tr,Point3d center,double width,double height){
+   // The clip coordinates belong to the unscaled sheet wrapper definition.
+   var points=new Point2dCollection();
+   points.Add(new Point2d(center.X-width/2,center.Y-height/2));
+   points.Add(new Point2d(center.X+width/2,center.Y+height/2));
+   var filter=new Autodesk.AutoCAD.DatabaseServices.Filters.SpatialFilter();
+   filter.Definition=new Autodesk.AutoCAD.DatabaseServices.Filters.SpatialFilterDefinition(points,Vector3d.ZAxis,0,0,0,true);
+   block.CreateExtensionDictionary();
+   var ext=(DBDictionary)tr.GetObject(block.ExtensionDictionary,OpenMode.ForWrite);
+   var dictionary=new DBDictionary();ext.SetAt("ACAD_FILTER",dictionary);tr.AddNewlyCreatedDBObject(dictionary,true);
+   dictionary.SetAt("SPATIAL",filter);tr.AddNewlyCreatedDBObject(filter,true);
+  }
   static Autodesk.AutoCAD.DatabaseServices.Filters.SpatialFilter ReadSheetClip(BlockReference br,Transaction tr){
    if(br.ExtensionDictionary.IsNull)return null;
    var ext=(DBDictionary)tr.GetObject(br.ExtensionDictionary,OpenMode.ForRead);
@@ -137,7 +149,7 @@ $helpers=@'
      br.UpgradeOpen();
      // Clip the wrapper to the union of original paper annotations and viewport
      // footprints, not merely the title border. No entities are erased.
-     AddRectClip(br,tr,new Point3d((e.MinPoint.X+e.MaxPoint.X)/2,(e.MinPoint.Y+e.MaxPoint.Y)/2,0),e.MaxPoint.X-e.MinPoint.X,e.MaxPoint.Y-e.MinPoint.Y);
+     AddSheetEnvelopeClip(br,tr,new Point3d((e.MinPoint.X+e.MaxPoint.X)/2,(e.MinPoint.Y+e.MaxPoint.Y)/2,0),e.MaxPoint.X-e.MinPoint.X,e.MaxPoint.Y-e.MinPoint.Y);
      say("GRID CONTENT GUARD "+(i+1)+" | "+e);
     }
     tr.Commit();
