@@ -1,8 +1,8 @@
-# Build standalone edition from the exact V2.7.2 staging tree.
+# Build standalone edition from the exact V2.7.3 staging tree.
 # Run AFTER v268-build-qualification.ps1 in the same Windows CI job.
 $ErrorActionPreference = 'Stop'
 $root = (Get-Location).Path
-$version = '2.7.2'
+$version = '2.7.3'
 $work = Join-Path $env:RUNNER_TEMP 'ap268-build'
 $wix = Join-Path $work 'wix\wix.exe'
 $stage=Join-Path $work 'multihost-stage'
@@ -25,7 +25,7 @@ $script:components=@()
 $top=Node $doc 'Wix' @{}
 # Shared product family with full MSI; standalone replaces a same-version full install.
 # Switch editions only after closing Autodesk applications and uninstalling previous edition.
-$pkg=Node $top 'Package' @{Name='AP CAD Export 2.7.2 RC';Manufacturer='AP BIM Tools';Version=$version;UpgradeCode='39A83E67-0A17-48A0-B328-68386F8CE19B';Scope='perMachine'}
+$pkg=Node $top 'Package' @{Name='AP CAD Export 2.7.3 RC';Manufacturer='AP BIM Tools';Version=$version;UpgradeCode='39A83E67-0A17-48A0-B328-68386F8CE19B';Scope='perMachine'}
 $null=Node $pkg 'MajorUpgrade' @{AllowSameVersionUpgrades='yes';Schedule='afterInstallInitialize';DowngradeErrorMessage='A newer AP BIM Tools edition is installed. Uninstall it before switching editions.'}
 $null=Node $pkg 'MediaTemplate' @{EmbedCab='yes'}
 function New-PayloadDir($parent,[string]$name,[string]$key){return ,(Node $parent 'Directory' @{Id=(Id 'D' $key);Name=$name})}
@@ -65,24 +65,24 @@ $engine=New-PayloadDir $ap 'CAD Engine' 'ProgramFiles/AP-BIM Tools/CAD Engine'
 PutTree $engine (Join-Path $stage 'Headless') 'ProgramFiles/AP-BIM Tools/CAD Engine'
 $feature=Node $pkg 'Feature' @{Id='CadExportOnly';Title='CAD Export';Level='1'}
 foreach($id in $script:components){$null=Node $feature 'ComponentRef' @{Id=$id}}
-$wxs=Join-Path $work 'AP-CAD-Export-272-Standalone.wxs'
+$wxs=Join-Path $work 'AP-CAD-Export-273-Standalone.wxs'
 $doc.Save($wxs)
-$out=Join-Path $root 'output\AP-CAD-Export-2.7.2-Standalone-RC.msi'
+$out=Join-Path $root 'output\AP-CAD-Export-2.7.3-Standalone-RC.msi'
 & $wix build -arch x64 -o $out $wxs
 if($LASTEXITCODE -ne 0){throw 'Standalone WiX build failed'}
 Need $out
 # Verify embedded cabinet contents through administrative extraction.
-$extract=Join-Path $work 'standalone-272-admin-extract'
+$extract=Join-Path $work 'standalone-273-admin-extract'
 New-Item -ItemType Directory -Path $extract -Force|Out-Null
 $p=Start-Process msiexec.exe -ArgumentList @('/a',('"'+$out+'"'),'/qn',('TARGETDIR="'+$extract+'"'),'/norestart') -PassThru -Wait
 if($p.ExitCode -ne 0){throw "Standalone MSI extraction failed: $($p.ExitCode)"}
 $actual=@(Get-ChildItem -LiteralPath $extract -Recurse -File|Where-Object {$_.Extension -ne '.msi'}|ForEach-Object {[pscustomobject]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}})
 $expectedKeys=@($script:expected|ForEach-Object {$_.Name+'|'+$_.Hash}|Sort-Object)
 $actualKeys=@($actual|ForEach-Object {$_.Name+'|'+$_.Hash}|Sort-Object)
-if(Compare-Object $expectedKeys $actualKeys){throw 'Standalone MSI payload differs from V2.7.2 staging files'}
+if(Compare-Object $expectedKeys $actualKeys){throw 'Standalone MSI payload differs from V2.7.3 staging files'}
 if(@($actual|Where-Object {$_.Name -like '*.addin'}).Count -ne 5){throw 'Standalone must have exactly five Revit manifests, one per year'}
-$script:expected|Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $root 'output\Standalone-272-Payload.csv')
+$script:expected|Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $root 'output\Standalone-273-Payload.csv')
 $hash=(Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
-"$hash  AP-CAD-Export-2.7.2-Standalone-RC.msi"|Set-Content -Encoding ASCII (Join-Path $root 'output\Standalone-272-SHA256.txt')
+"$hash  AP-CAD-Export-2.7.3-Standalone-RC.msi"|Set-Content -Encoding ASCII (Join-Path $root 'output\Standalone-273-SHA256.txt')
 Write-Host "Standalone MSI payload PASS: $out"
 'Standalone payload verified; live Revit 2023-2027 / AutoCAD 2021-2027 Ribbon, modes A/B/C, edition switching and uninstall still require testing.'|Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY

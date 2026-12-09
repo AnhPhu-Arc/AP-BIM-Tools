@@ -48,6 +48,7 @@ $t=$t.Replace($old,$new)
 & (Join-Path $root '.ci\v268-sheet-frame.ps1') -CadExportRoot $module
 & (Join-Path $root '.ci\v271-settings.ps1') -CadExportRoot $module
 & (Join-Path $root '.ci\v272-model-envelope.ps1') -CadExportRoot $module
+& (Join-Path $root '.ci\v273-clip-repair.ps1') -CadExportRoot $module
 
 # The AP builds populate the official Revit reference packages used by Nice3point.
 $nuget=if($env:NUGET_PACKAGES){$env:NUGET_PACKAGES}else{Join-Path $env:USERPROFILE '.nuget\packages'}
