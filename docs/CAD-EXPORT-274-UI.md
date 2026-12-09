@@ -1,0 +1,2 @@
+# CAD Export 2.7.4 — responsive UI
+User reported horizontal scrolling and obscured buttons when path/status long, V2.7.3 Revit 2024. Fixed width vertical settings region, pinned output path/browse/status/progress/actions, single-line real editable path with full tooltip, short button caption, no path truncation in storage or export. Resize test uses same WinForms helper at four sizes, long paths and status, scroll and disabled controls. No changes to model A/B/C, clipping, source selection, or last-success settings engine. Runtime Revit still requires verification.
