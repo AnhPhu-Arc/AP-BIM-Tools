@@ -1,0 +1,376 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Collections.Generic;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+
+namespace CadSheetExport {
+ public partial class Processor {
+  // The final DWG contains actual editable Model entities, not sheet or viewport wrappers.
+  // Temporary projection filters are not used to determine the physical output boundary.
+  sealed class EditBoundary {
+   public readonly Point2d[] P;
+   public readonly double X0,Y0,X1,Y1,Eps;
+   public EditBoundary(Point2d[] p,Matrix3d xf){
+    if(p==null||p.Length<2)throw new System.Exception("Invalid viewport clip boundary");
+    if(p.Length==2){
+     double a=Math.Min(p[0].X,p[1].X),b=Math.Min(p[0].Y,p[1].Y),c=Math.Max(p[0].X,p[1].X),d=Math.Max(p[0].Y,p[1].Y);
+     p=new[]{new Point2d(a,b),new Point2d(c,b),new Point2d(c,d),new Point2d(a,d)};
+    }
+    var q=p.Select(x=>new Point3d(x.X,x.Y,0).TransformBy(xf)).Select(x=>new Point2d(x.X,x.Y)).ToList();
+    if(q.Count>3&&q[0].GetDistanceTo(q[q.Count-1])<1e-9)q.RemoveAt(q.Count-1);
+    P=q.ToArray();X0=P.Min(x=>x.X);Y0=P.Min(x=>x.Y);X1=P.Max(x=>x.X);Y1=P.Max(x=>x.Y);
+    Eps=Math.Max(1e-7,Math.Max(X1-X0,Y1-Y0)*1e-9);
+    if(P.Length<3||X1-X0<=Eps||Y1-Y0<=Eps)throw new System.Exception("Degenerate viewport clip polygon");
+   }
+   public bool Inside(double x,double y){
+    bool hit=false;
+    for(int i=0,j=P.Length-1;i<P.Length;j=i++){
+     var a=P[j];var b=P[i];double dx=b.X-a.X,dy=b.Y-a.Y,ls=dx*dx+dy*dy;
+     if(ls>Eps*Eps){
+      double t=((x-a.X)*dx+(y-a.Y)*dy)/ls;
+      if(t>=-Eps&&t<=1+Eps&&Math.Abs((x-a.X)*dy-(y-a.Y)*dx)<=Eps*Math.Sqrt(ls))return true;
+     }
+     if((a.Y>y)!=(b.Y>y)&&x<(b.X-a.X)*(y-a.Y)/(b.Y-a.Y)+a.X)hit=!hit;
+    }
+    return hit;
+   }
+   public bool Inside(Point3d p){return Inside(p.X,p.Y);}
+   static bool SegmentBox(Point2d a,Point2d b,double x0,double y0,double x1,double y1){
+    if(x0>x1||y0>y1)return false;
+    double lo=0,hi=1,dx=b.X-a.X,dy=b.Y-a.Y;
+    double[] p={-dx,dx,-dy,dy},q={a.X-x0,x1-a.X,a.Y-y0,y1-a.Y};
+    for(int i=0;i<4;i++){
+     if(Math.Abs(p[i])<1e-15){if(q[i]<0)return false;continue;}
+     double t=q[i]/p[i];
+     if(p[i]<0)lo=Math.Max(lo,t);else hi=Math.Min(hi,t);
+     if(lo>hi)return false;
+    }
+    return true;
+   }
+   // -1 outside, 0 boundary crossing/uncertain, 1 certainly within polygon.
+   public int Classify(Extents3d e){
+    double a=e.MinPoint.X,b=e.MinPoint.Y,c=e.MaxPoint.X,d=e.MaxPoint.Y;
+    if(c<X0-Eps||a>X1+Eps||d<Y0-Eps||b>Y1+Eps)return -1;
+    var corners=new[]{Inside(a,b),Inside(a,d),Inside(c,b),Inside(c,d)};
+    bool edge=false,interior=false;
+    for(int i=0;i<P.Length;i++){
+     var u=P[i];var v=P[(i+1)%P.Length];
+     edge|=SegmentBox(u,v,a-Eps,b-Eps,c+Eps,d+Eps);
+     interior|=SegmentBox(u,v,a+Eps,b+Eps,c-Eps,d-Eps);
+    }
+    if(corners.All(x=>x)&&!interior)return 1;
+    if(!corners.Any(x=>x)&&!edge&&!P.Any(x=>x.X>=a-Eps&&x.X<=c+Eps&&x.Y>=b-Eps&&x.Y<=d+Eps))return -1;
+    return 0;
+   }
+  }
+  sealed class EditStats {
+   public int Kept,Trimmed,Outside,Expanded;
+   public readonly List<ObjectId> Order=new List<ObjectId>();
+   public string Sheet;
+  }
+  sealed class EditRecord {
+   public string Handle,Kind;
+   public Extents3d Bounds;
+  }
+  static Entity EditEntity(Transaction tr,ObjectId id,OpenMode mode){
+   return tr.GetObject(id,mode,false,true) as Entity;
+  }
+  static Extents3d EditBounds(Entity e){
+   try{return e.GeometricExtents;}
+   catch(Autodesk.AutoCAD.Runtime.Exception ex){throw new System.Exception("Cannot measure editable "+e.GetType().Name+" | "+e.Handle,ex);}
+  }
+  static bool EditVisible(Entity e,Transaction tr){
+   var layer=(LayerTableRecord)tr.GetObject(e.LayerId,OpenMode.ForRead);
+   return e.Visible&&!layer.IsOff&&!layer.IsFrozen;
+  }
+  static void InheritBlockStyle(Entity e,BlockReference parent){
+   if(e.Layer=="0")e.LayerId=parent.LayerId;
+   if(e.ColorIndex==0)e.Color=parent.Color;
+   if(e.Linetype.Equals("ByBlock",StringComparison.OrdinalIgnoreCase))e.LinetypeId=parent.LinetypeId;
+   if(e.LineWeight==LineWeight.ByBlock)e.LineWeight=parent.LineWeight;
+   if(e.Transparency.IsByBlock)e.Transparency=parent.Transparency;
+  }
+  static void EditTransform(Entity e,Matrix3d xf,Transaction tr){
+   // Preserve editable linear measurement when projecting a scaled viewport.
+   var dim=e as Dimension;
+   double factor=Vector3d.XAxis.TransformBy(xf).Length;
+   bool linear=dim is AlignedDimension||dim is RotatedDimension||dim is RadialDimension||dim is DiametricDimension||dim is OrdinateDimension;
+   double oldLfac=linear?dim.Dimlfac:1;
+   var br=e as BlockReference;
+   var att=new Dictionary<ObjectId,Point3d>();
+   if(br!=null)foreach(ObjectId id in br.AttributeCollection){
+    var ar=tr.GetObject(id,OpenMode.ForRead,false,true) as AttributeReference;if(ar!=null)att[id]=ar.Position;
+   }
+   e.TransformBy(xf);
+   if(br!=null)foreach(var item in att){
+    var ar=(AttributeReference)tr.GetObject(item.Key,OpenMode.ForWrite,false,true);
+    var expected=item.Value.TransformBy(xf);
+    if(ar.Position.DistanceTo(expected)>1e-6){
+     if(ar.Position.DistanceTo(item.Value)>1e-6)throw new System.Exception("Attribute transform changed unexpectedly: "+ar.Handle);
+     ar.TransformBy(xf);
+    }
+    if(ar.Position.DistanceTo(expected)>1e-5)throw new System.Exception("Attribute transform failed: "+ar.Handle);
+   }
+   if(linear&&factor>1e-12&&(Math.Abs(factor-1)>1e-9||oldLfac<0)){dim.Dimlfac=Math.Abs(oldLfac)/factor;dim.RecomputeDimensionBlock(true);}
+  }
+  static List<ObjectId> EditDrawOrder(BlockTableRecord b,Transaction tr){
+   var all=b.Cast<ObjectId>().ToList();
+   var table=(DrawOrderTable)tr.GetObject(b.DrawOrderTableId,OpenMode.ForRead);
+   var order=table.GetFullDrawOrder(0).Cast<ObjectId>().ToList();
+   var ids=new HashSet<ObjectId>(all);
+   if(order.Count!=all.Count||order.Any(x=>!ids.Contains(x)))return all;
+   return order;
+  }
+  static Dictionary<ObjectId,ObjectId> EditMap(IdMapping map){
+   var result=new Dictionary<ObjectId,ObjectId>();
+   foreach(IdPair pair in map)if(pair.IsCloned&&!pair.Key.IsNull&&!pair.Value.IsNull)result[pair.Key]=pair.Value;
+   return result;
+  }
+  static bool HasAttributes(BlockReference b,Transaction tr){
+   if(b.AttributeCollection.Count>0||b.IsDynamicBlock)return true;
+   var d=(BlockTableRecord)tr.GetObject(b.BlockTableRecord,OpenMode.ForRead);
+   foreach(ObjectId id in d)if(tr.GetObject(id,OpenMode.ForRead) is AttributeDefinition)return true;
+   return false;
+  }
+  static void CheckUnclippedBlock(BlockReference br,Transaction tr,HashSet<ObjectId> chain,int depth){
+   if(depth>32)throw new System.Exception("Nested block depth exceeds limit");
+   var clip=ReadSheetClip(br,tr);
+   if(clip!=null&&clip.Definition.Enabled)throw new System.Exception("Existing source XCLIP requires explicit physical conversion | "+br.Handle);
+   var d=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
+   if(d.Name.IndexOf("CSE_VP_",StringComparison.OrdinalIgnoreCase)>=0||d.Name.IndexOf("CSE_SHEET_",StringComparison.OrdinalIgnoreCase)>=0)
+    throw new System.Exception("Generated wrapper in editable output | "+d.Name);
+   if(d.IsFromExternalReference||d.IsFromOverlayReference)throw new System.Exception("Unbound Xref in editable Model | "+d.Name);
+   if(!chain.Add(d.ObjectId))throw new System.Exception("Circular block nesting");
+   try{foreach(ObjectId id in d)if(tr.GetObject(id,OpenMode.ForRead) is BlockReference child)CheckUnclippedBlock(child,tr,chain,depth+1);}
+   finally{chain.Remove(d.ObjectId);}
+  }
+  static void RepairEditableRaster(Entity e,Transaction tr){
+   var im=e as RasterImage;if(im==null)return;
+   if(im.ImageDefId.IsNull)throw new System.Exception("Editable raster definition missing: "+im.Handle);
+   if(im.ReactorId.IsNull){
+    RasterImage.EnableReactors(true);
+    var def=(RasterImageDef)tr.GetObject(im.ImageDefId,OpenMode.ForWrite);
+    im.AssociateRasterDef(def);
+   }
+   if(im.ReactorId.IsNull)throw new System.Exception("Editable raster reactor missing: "+im.Handle);
+  }
+  static List<ObjectId> ExpandEditBlock(Database db,Transaction tr,BlockTableRecord model,BlockReference br,EditStats stats){
+   var definition=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
+   if(definition.IsFromExternalReference||definition.IsFromOverlayReference)throw new System.Exception("Cannot expand unbound Xref "+definition.Name);
+   var source=EditDrawOrder(definition,tr);
+   var input=new ObjectIdCollection(source.ToArray());
+   var output=new List<ObjectId>();
+   if(input.Count>0){
+    var map=new IdMapping();db.DeepCloneObjects(input,model.ObjectId,map,false);
+    var mapped=EditMap(map);
+    foreach(ObjectId id in source){
+     ObjectId newid;if(!mapped.TryGetValue(id,out newid))throw new System.Exception("Block content clone failed: "+definition.Name);
+     var e=EditEntity(tr,newid,OpenMode.ForWrite);
+     if(e==null||!e.OwnerId.Equals(model.ObjectId))throw new System.Exception("Invalid editable block child");
+     InheritBlockStyle(e,br);EditTransform(e,br.BlockTransform,tr);RepairEditableRaster(e,tr);output.Add(newid);
+    }
+   }
+   br.UpgradeOpen();br.Erase();stats.Expanded++;
+   return output;
+  }
+  static bool CurveSamplesInside(Curve curve,EditBoundary boundary){
+   double a=curve.StartParam,b=curve.EndParam;
+   foreach(double f in new[]{0.0,0.1,0.25,0.5,0.75,0.9,1.0})
+    if(!boundary.Inside(curve.GetPointAtParameter(a+(b-a)*f)))return false;
+   return true;
+  }
+  static bool CurveInteriorSample(Curve curve,EditBoundary boundary){
+   return boundary.Inside(curve.GetPointAtParameter((curve.StartParam+curve.EndParam)/2));
+  }
+  static List<double> ClipCurveParameters(Curve curve,EditBoundary boundary){
+   var ext=EditBounds(curve);
+   if(ext.MaxPoint.Z-ext.MinPoint.Z>boundary.Eps)throw new System.Exception("Non-planar curve crosses viewport | "+curve.Handle);
+   var cuts=new List<double>();double z=(ext.MinPoint.Z+ext.MaxPoint.Z)/2;
+   double lo=curve.StartParam,hi=curve.EndParam,eps=Math.Max(1e-10,Math.Abs(hi-lo)*1e-10);
+   for(int i=0;i<boundary.P.Length;i++){
+    var a=boundary.P[i];var b=boundary.P[(i+1)%boundary.P.Length];
+    if(a.GetDistanceTo(b)<boundary.Eps)continue;
+    using(var line=new Line(new Point3d(a.X,a.Y,z),new Point3d(b.X,b.Y,z))){
+     var pts=new Point3dCollection();
+     curve.IntersectWith(line,Intersect.OnBothOperands,pts,IntPtr.Zero,IntPtr.Zero);
+     foreach(Point3d hit in pts){
+      var q=curve.GetClosestPointTo(hit,false);double t=curve.GetParameterAtPoint(q);
+      if(t>lo+eps&&t<hi-eps&&!cuts.Any(x=>Math.Abs(x-t)<=eps))cuts.Add(t);
+     }
+    }
+   }
+   cuts.Sort();return cuts;
+  }
+  static void TrimEditCurve(Curve curve,EditBoundary boundary,BlockTableRecord model,Transaction tr,EditStats stats){
+   var cuts=ClipCurveParameters(curve,boundary);
+   if(cuts.Count==0){
+    if(CurveSamplesInside(curve,boundary)){stats.Kept++;stats.Order.Add(curve.ObjectId);return;}
+    if(!CurveInteriorSample(curve,boundary)){curve.UpgradeOpen();curve.Erase();stats.Outside++;return;}
+    throw new System.Exception("Ambiguous curve at viewport boundary | "+curve.Handle);
+   }
+   var pars=new DoubleCollection(cuts.ToArray());
+   var pieces=curve.GetSplitCurves(pars);
+   int n=0;
+   foreach(DBObject obj in pieces){
+    var part=obj as Curve;
+    if(part==null){obj.Dispose();throw new System.Exception("Curve split returned non-curve");}
+    if(!CurveInteriorSample(part,boundary)){part.Dispose();continue;}
+    if(!CurveSamplesInside(part,boundary)){part.Dispose();throw new System.Exception("Curve trim verification failed | "+curve.Handle);}
+    part.SetPropertiesFrom(curve);
+    using(var data=curve.XData){if(data!=null)part.XData=data;}
+    var id=model.AppendEntity(part);tr.AddNewlyCreatedDBObject(part,true);stats.Order.Add(id);n++;
+   }
+   curve.UpgradeOpen();curve.Erase();stats.Trimmed++;if(n==0)stats.Outside++;
+  }
+  static void EditPhysicalEntity(Database db,Transaction tr,BlockTableRecord model,ObjectId id,EditBoundary boundary,EditStats stats,int depth){
+   if(depth>32)throw new System.Exception("Editable block nesting limit");
+   var e=EditEntity(tr,id,OpenMode.ForWrite);if(e==null)throw new System.Exception("Non-entity in projection");
+   if(!EditVisible(e,tr)){e.Erase();stats.Outside++;return;}
+   var ext=EditBounds(e);int relation=boundary.Classify(ext);
+   if(relation<0){e.Erase();stats.Outside++;return;}
+   if(e is BlockReference br){
+    var clip=ReadSheetClip(br,tr);
+    if(clip!=null&&clip.Definition.Enabled)throw new System.Exception("Nested source XCLIP cannot safely be removed | "+br.Handle);
+    if(HasAttributes(br,tr)){
+     if(relation!=1)throw new System.Exception("Attributed/dynamic block crosses viewport; cannot retain attributes and trim without conversion | "+br.Handle);
+     CheckUnclippedBlock(br,tr,new HashSet<ObjectId>(),0);stats.Kept++;stats.Order.Add(id);return;
+    }
+    foreach(var child in ExpandEditBlock(db,tr,model,br,stats))EditPhysicalEntity(db,tr,model,child,boundary,stats,depth+1);
+    return;
+   }
+   if(e is ProxyEntity||e is Viewport||e is Ole2Frame||e is UnderlayReference)
+    throw new System.Exception("Unsupported visible editable object: "+e.GetType().Name+" | "+e.Handle);
+   if(relation==1){RepairEditableRaster(e,tr);stats.Kept++;stats.Order.Add(id);return;}
+   var curve=e as Curve;
+   if(curve!=null){TrimEditCurve(curve,boundary,model,tr,stats);return;}
+   // Native object semantics are more important than silently degrading the drawing.
+   // Crossing Text, Hatch, Dimension, raster, etc. need an explicit conversion policy.
+   throw new System.Exception("Object intersects viewport boundary; native type cannot be guaranteed: "+e.GetType().Name+" | "+e.Handle);
+  }
+  static void EditPaperEntity(Entity e,Transaction tr,EditStats stats){
+   if(e is BlockReference br)CheckUnclippedBlock(br,tr,new HashSet<ObjectId>(),0);
+   if(e is Viewport||e is ProxyEntity||e is Ole2Frame||e is UnderlayReference)throw new System.Exception("Unsupported paper entity "+e.GetType().Name+" | "+e.Handle);
+   RepairEditableRaster(e,tr);stats.Kept++;stats.Order.Add(e.ObjectId);
+  }
+  static void CheckWithinEnvelope(Entity e,Extents3d envelope){
+   var ex=EditBounds(e);double eps=Math.Max(0.02,Math.Max(envelope.MaxPoint.X-envelope.MinPoint.X,envelope.MaxPoint.Y-envelope.MinPoint.Y)*1e-8);
+   if(ex.MinPoint.X<envelope.MinPoint.X-eps||ex.MinPoint.Y<envelope.MinPoint.Y-eps||ex.MaxPoint.X>envelope.MaxPoint.X+eps||ex.MaxPoint.Y>envelope.MaxPoint.Y+eps)
+    throw new System.Exception("Editable geometry outside reserved sheet envelope: "+e.GetType().Name+" | "+e.Handle);
+  }
+  static Extents3d ShiftEnvelope(Extents3d e,Matrix3d transform){
+   return new Extents3d(e.MinPoint.TransformBy(transform),e.MaxPoint.TransformBy(transform));
+  }
+  static void VerifyEditableModel(Database db,Dictionary<string,EditRecord> expected,Action<string> say){
+   using(var tr=db.TransactionManager.StartTransaction()){
+    var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+    var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
+    int n=0;
+    foreach(ObjectId id in ms){
+     var e=EditEntity(tr,id,OpenMode.ForRead);
+     EditRecord rec;
+     if(e==null||!expected.TryGetValue(e.Handle.ToString(),out rec)||rec.Kind!=e.GetType().Name)
+      throw new System.Exception("Unexpected object in reopened editable Model");
+     if(e is BlockReference br)CheckUnclippedBlock(br,tr,new HashSet<ObjectId>(),0);
+     CheckWithinEnvelope(e,rec.Bounds);n++;
+    }
+    if(n!=expected.Count)throw new System.Exception("Editable output count changed: "+n+" / "+expected.Count);
+    say("EDITABLE MODEL REOPEN OK | entities="+n+" | no active generated XCLIP");
+   }
+  }
+  static void MergeEditable(List<SheetItem> sheets,string path,DwgVersion version,int columns,double gap,Action<string> say,Dictionary<string,Extents3d> frames,Dictionary<string,Extents3d> envelopes,Dictionary<string,Point2d[]> clips){
+   if(sheets.Count==0||frames==null||envelopes==null||clips==null)throw new System.Exception("Editable Model inputs missing");
+   CheckGridMath();
+   var grid=new FrameGrid(sheets.Select(s=>frames[s.FinalDwg]).ToArray(),columns,gap,sheets.Select(s=>envelopes[s.FinalDwg]).ToArray());
+   var used=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   var expected=new Dictionary<string,EditRecord>(StringComparer.OrdinalIgnoreCase);
+   using(var target=new Database(true,true)){
+    for(int i=0;i<sheets.Count;i++){
+     var sheet=sheets[i];var stats=new EditStats{Sheet=sheet.Number};
+     try{
+      using(var src=Open(sheet.FinalDwg))using(var st=src.TransactionManager.StartTransaction()){
+       var sbt=(BlockTable)st.GetObject(src.BlockTableId,OpenMode.ForRead);
+       var sm=(BlockTableRecord)st.GetObject(sbt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
+       var ids=EditDrawOrder(sm,st);
+       if(ids.Count==0)throw new System.Exception("Empty projected sheet");
+       if(i==0)target.Insunits=src.Insunits;
+       var shift=Matrix3d.Displacement(grid.Insert(i)-Point3d.Origin);
+       var envelope=ShiftEnvelope(grid.Envelopes[i],shift);
+       InDb(target,()=>{using(var dt=target.TransactionManager.StartTransaction()){
+        var bt=(BlockTable)dt.GetObject(target.BlockTableId,OpenMode.ForRead);
+        var ms=(BlockTableRecord)dt.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+        var map=new IdMapping();src.WblockCloneObjects(new ObjectIdCollection(ids.ToArray()),ms.ObjectId,map,DuplicateRecordCloning.MangleName,false);
+        RepairRasterMap(src,target,st,dt,map,say);
+        var mapped=EditMap(map);
+        foreach(var oldid in ids){
+         ObjectId id;if(!mapped.TryGetValue(oldid,out id))throw new System.Exception("Sheet object clone missing");
+         var original=EditEntity(st,oldid,OpenMode.ForRead);
+         var e=EditEntity(dt,id,OpenMode.ForWrite);
+         if(e==null||!e.OwnerId.Equals(ms.ObjectId))throw new System.Exception("Invalid direct Model clone");
+         var oldbr=original as BlockReference;Point2d[] points=null;string name=null;
+         if(oldbr!=null)name=((BlockTableRecord)st.GetObject(oldbr.BlockTableRecord,OpenMode.ForRead)).Name;
+         EditTransform(e,shift,dt);
+         if(name!=null&&clips.TryGetValue(name,out points)){
+          if(!used.Add(name))throw new System.Exception("Repeated viewport projection "+name);
+          var br=(BlockReference)e;
+          var boundary=new EditBoundary(points,br.BlockTransform);
+          foreach(var child in ExpandEditBlock(target,dt,ms,br,stats))EditPhysicalEntity(target,dt,ms,child,boundary,stats,0);
+         }else{
+          if(name!=null&&name.StartsWith("CSE_VP_",StringComparison.OrdinalIgnoreCase))throw new System.Exception("Missing physical viewport boundary "+name);
+          EditPaperEntity(e,dt,stats);
+         }
+        }
+        if(stats.Order.Count==0)throw new System.Exception("No visible editable entities in sheet");
+        var order=(DrawOrderTable)dt.GetObject(ms.DrawOrderTableId,OpenMode.ForWrite);
+        order.MoveToTop(new ObjectIdCollection(stats.Order.ToArray()));
+        foreach(ObjectId id in stats.Order){
+         var e=EditEntity(dt,id,OpenMode.ForRead);CheckWithinEnvelope(e,envelope);
+         string handle=e.Handle.ToString();expected.Add(handle,new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope});
+        }
+        dt.Commit();
+       }});
+      }
+      say("EDITABLE SHEET "+sheet.Number+" | row="+(i/columns+1)+" | col="+(i%columns+1)+" | native="+stats.Kept+" | trimmed="+stats.Trimmed+" | outside="+stats.Outside+" | expanded="+stats.Expanded);
+     }catch(System.Exception ex){throw new System.Exception("EDITABLE MODEL | "+sheet.Number+" | "+ex.Message,ex);}
+    }
+    if(used.Count!=clips.Count)throw new System.Exception("Editable viewport count mismatch "+used.Count+" / "+clips.Count);
+    // Remove unreferenced generated block definitions. The ordinary symbol and
+    // title-block definitions remain usable. Do not purge arbitrary user styles.
+    InDb(target,()=>{using(var tr=target.TransactionManager.StartTransaction()){
+     var bt=(BlockTable)tr.GetObject(target.BlockTableId,OpenMode.ForRead);
+     var candidates=new ObjectIdCollection();
+     foreach(ObjectId id in bt){
+      var def=(BlockTableRecord)tr.GetObject(id,OpenMode.ForRead);
+      if(def.Name.IndexOf("CSE_VP_",StringComparison.OrdinalIgnoreCase)>=0||def.Name.IndexOf("CSE_SHEET_",StringComparison.OrdinalIgnoreCase)>=0)candidates.Add(id);
+     }
+     target.Purge(candidates);
+     foreach(ObjectId id in candidates){var def=(BlockTableRecord)tr.GetObject(id,OpenMode.ForWrite);def.Erase();}
+     tr.Commit();
+    }});
+    VerifyEditableModel(target,expected,say);
+    target.SaveAs(path,version);
+   }
+   using(var check=Open(path))VerifyEditableModel(check,expected,say);
+   say("MODEL VERIFIED: "+sheets.Count+" editable sheets");
+  }
+  static void EditableGeometryProbe(Database db,Action<string> say){
+   InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+    var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+    var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+    var clip=new EditBoundary(new[]{new Point2d(0,0),new Point2d(100,100)},Matrix3d.Identity);
+    var line=new Line(new Point3d(-10,50,0),new Point3d(120,50,0));line.ColorIndex=3;
+    var id=ms.AppendEntity(line);tr.AddNewlyCreatedDBObject(line,true);
+    var stats=new EditStats();EditPhysicalEntity(db,tr,ms,id,clip,stats,0);
+    if(stats.Trimmed!=1||stats.Order.Count!=1)throw new System.Exception("Editable crossing line fixture failed");
+    var result=(Line)tr.GetObject(stats.Order[0],OpenMode.ForRead);
+    if(Math.Abs(result.Length-100)>1e-5||result.ColorIndex!=3||Math.Min(result.StartPoint.X,result.EndPoint.X)<-1e-6||Math.Max(result.StartPoint.X,result.EndPoint.X)>100+1e-6)throw new System.Exception("Editable line endpoints/properties mismatch");
+    var text=new DBText{Position=new Point3d(10,10,0),Height=2,TextString="AP native text"};var tid=ms.AppendEntity(text);tr.AddNewlyCreatedDBObject(text,true);
+    EditPhysicalEntity(db,tr,ms,tid,clip,stats,0);
+    if(text.IsErased||text.TextString!="AP native text"||!stats.Order.Contains(tid))throw new System.Exception("Editable native Text lost");
+    tr.Abort(); // fixture never changes project drawings
+   }});
+   say("PASS: physical line trim, property and editable text fixture");
+  }
+ }
+}
