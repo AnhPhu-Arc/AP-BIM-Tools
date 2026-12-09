@@ -117,8 +117,18 @@ namespace CadSheetExport {
    // Preserve editable linear measurement when projecting a scaled viewport.
    var dim=e as Dimension;
    bool linear=dim is AlignedDimension||dim is RotatedDimension||dim is RadialDimension||dim is DiametricDimension||dim is OrdinateDimension;
-   double factor=linear?Vector3d.XAxis.TransformBy(xf).Length:1;
+   double factor=dim!=null?Vector3d.XAxis.TransformBy(xf).Length:1;
    double oldLfac=linear?dim.Dimlfac:1;
+   double oldScale=dim!=null?dim.Dimscale:1;
+   bool scaled=dim!=null&&Math.Abs(factor-1)>1e-9;
+   // Capture per-entity effective overrides before TransformBy. Dimscale
+   // controls graphical sizes, Dimlfac controls measured linear values.
+   double oldText=scaled?dim.Dimtxt:0,oldArrow=scaled?dim.Dimasz:0;
+   double oldExe=scaled?dim.Dimexe:0,oldExo=scaled?dim.Dimexo:0;
+   double oldGap=scaled?dim.Dimgap:0,oldDli=scaled?dim.Dimdli:0;
+   double oldMeasurement=linear&&scaled?dim.Measurement:0;
+   string oldOverride=scaled?dim.DimensionText:null;
+   bool annotative=scaled&&dim.Annotative==AnnotativeStates.True;
    var br=e as BlockReference;
    Dictionary<ObjectId,Point3d> att=null;
    if(br!=null&&br.AttributeCollection.Count>0){att=new Dictionary<ObjectId,Point3d>();foreach(ObjectId id in br.AttributeCollection){
@@ -134,7 +144,26 @@ namespace CadSheetExport {
     }
     if(ar.Position.DistanceTo(expected)>1e-5)throw new System.Exception("Attribute transform failed: "+ar.Handle);
    }
-   if(linear&&factor>1e-12&&(Math.Abs(factor-1)>1e-9||oldLfac<0)){dim.Dimlfac=Math.Abs(oldLfac)/factor;dim.RecomputeDimensionBlock(true);}
+   if(scaled){
+    if(factor<=1e-12||double.IsNaN(factor)||double.IsInfinity(factor))throw new System.Exception("Invalid dimension projection scale");
+    // The output Model uses paper-sized coordinates. Freeze an annotative
+    // or auto-scale dimension at its paper-size appearance instead of
+    // allowing the final Model CANNOSCALE to enlarge it again.
+    if(annotative)dim.Annotative=AnnotativeStates.False;
+    double appearance=oldScale>0&&!annotative?oldScale*factor:1.0;
+    dim.Dimtxt=oldText;dim.Dimasz=oldArrow;dim.Dimexe=oldExe;
+    dim.Dimexo=oldExo;dim.Dimgap=oldGap;dim.Dimdli=oldDli;
+    dim.Dimscale=appearance;
+    if(linear)dim.Dimlfac=Math.Abs(oldLfac)/factor;
+    if(dim.DimensionText!=oldOverride)dim.DimensionText=oldOverride;
+    dim.RecomputeDimensionBlock(true);
+    if(Math.Abs(dim.Dimscale-appearance)>Math.Max(1e-9,appearance*1e-8))
+     throw new System.Exception("Dimension appearance scale rejected | "+dim.Handle);
+    if(linear&&Math.Abs(Math.Abs(dim.Measurement*dim.Dimlfac)-Math.Abs(oldMeasurement*oldLfac))>Math.Max(1e-5,Math.Abs(oldMeasurement*oldLfac)*1e-6))
+     throw new System.Exception("Dimension measurement changed during projection | "+dim.Handle);
+   }else if(linear&&oldLfac<0){
+    dim.Dimlfac=Math.Abs(oldLfac);dim.RecomputeDimensionBlock(true);
+   }
   }
   static List<ObjectId> EditDrawOrder(BlockTableRecord b,Transaction tr){
    var all=b.Cast<ObjectId>().ToList();
@@ -303,6 +332,43 @@ namespace CadSheetExport {
     say("EDITABLE MODEL REOPEN OK | entities="+n+" | no active generated XCLIP");
    }
   }
+  // Consistent clear spacing between equal-sized frames. Compute a single
+  // safety increment for the whole drawing, not varying by column/row.
+  // Mixed frame sizes retain a straight common top-left grid and can
+  // necessarily have different edge gaps.
+  sealed class UniformEditGrid {
+   public readonly double[] X,Y;
+   public readonly Extents3d[] Frames,Envelopes;
+   public readonly double Gap;
+   public UniformEditGrid(Extents3d[] f,int cols,double requested,Extents3d[] e){
+    if(f.Length==0||f.Length!=e.Length||cols<1||requested<0||double.IsNaN(requested)||double.IsInfinity(requested))throw new System.Exception("Invalid uniform grid inputs");
+    Frames=f;Envelopes=e;X=new double[f.Length];Y=new double[f.Length];
+    int nc=Math.Min(cols,f.Length),nr=(f.Length-1)/cols+1;
+    var widths=new double[nc];var heights=new double[nr];
+    double left=0,right=0,top=0,bottom=0;
+    for(int i=0;i<f.Length;i++){
+     var a=f[i];var b=e[i];double w=a.MaxPoint.X-a.MinPoint.X,h=a.MaxPoint.Y-a.MinPoint.Y;
+     if(w<=0||h<=0||!ValidFrame(a)||!ValidFrame(b))throw new System.Exception("Invalid uniform grid frame");
+     widths[i%cols]=Math.Max(widths[i%cols],w);heights[i/cols]=Math.Max(heights[i/cols],h);
+     left=Math.Max(left,a.MinPoint.X-b.MinPoint.X);
+     right=Math.Max(right,b.MaxPoint.X-a.MaxPoint.X);
+     top=Math.Max(top,b.MaxPoint.Y-a.MaxPoint.Y);
+     bottom=Math.Max(bottom,a.MinPoint.Y-b.MinPoint.Y);
+    }
+    Gap=requested+Math.Max(left+right,top+bottom);
+    var cx=new double[nc];var ry=new double[nr];
+    for(int j=1;j<nc;j++)cx[j]=cx[j-1]+widths[j-1]+Gap;
+    for(int j=1;j<nr;j++)ry[j]=ry[j-1]-heights[j-1]-Gap;
+    for(int i=0;i<f.Length;i++){X[i]=cx[i%cols];Y[i]=ry[i/cols];}
+    for(int i=0;i<f.Length;i++)for(int j=0;j<i;j++){
+     var a=e[i];var b=e[j];var u=Insert(i);var v=Insert(j);
+     double dx=Math.Min(a.MaxPoint.X+u.X,b.MaxPoint.X+v.X)-Math.Max(a.MinPoint.X+u.X,b.MinPoint.X+v.X);
+     double dy=Math.Min(a.MaxPoint.Y+u.Y,b.MaxPoint.Y+v.Y)-Math.Max(a.MinPoint.Y+u.Y,b.MinPoint.Y+v.Y);
+     if(dx>1e-6&&dy>1e-6)throw new System.Exception("Uniform editable grid overlap "+(j+1)+" / "+(i+1));
+    }
+   }
+   public Point3d Insert(int i){return new Point3d(X[i]-Frames[i].MinPoint.X,Y[i]-Frames[i].MaxPoint.Y,0);}
+  }
   static void MergeEditable(List<SheetItem> sheets,string path,DwgVersion version,int columns,double gap,Action<string> say,Dictionary<string,Extents3d> frames,Dictionary<string,Extents3d> envelopes,Dictionary<string,Point2d[]> clips){
    if(sheets.Count==0||frames==null||envelopes==null||clips==null)throw new System.Exception("Editable Model inputs missing");
    var total=System.Diagnostics.Stopwatch.StartNew();
@@ -366,7 +432,8 @@ namespace CadSheetExport {
     // including whole annotations crossing a viewport. No XCLIP wrapper.
     say("PERF editable geometry ms="+total.ElapsedMilliseconds);
     var placementClock=System.Diagnostics.Stopwatch.StartNew();
-    var grid=new FrameGrid(frameList,columns,gap,measured);
+    var grid=new UniformEditGrid(frameList,columns,gap,measured);
+    say("EDITABLE GRID GAP | requested="+gap+" | actual="+grid.Gap);
     for(int i=0;i<sheets.Count;i++){
      var shift=Matrix3d.Displacement(grid.Insert(i)-Point3d.Origin);
      var envelope=ShiftEnvelope(grid.Envelopes[i],shift);
@@ -464,9 +531,25 @@ namespace CadSheetExport {
     var env=frame;env.AddExtents(EditBounds(mt));
     var g=new FrameGrid(new[]{frame,frame,frame,frame},2,10,new[]{env,frame,frame,frame});
     if(g.X[1]-g.X[0]<env.MaxPoint.X+10-1e-6)throw new System.Exception("Retained MText envelope spacing failed");
+    var ugrid=new UniformEditGrid(new[]{frame,frame,frame,frame},2,10,new[]{env,frame,frame,frame});
+    if(Math.Abs(ugrid.X[1]-ugrid.X[0]-100-ugrid.Gap)>1e-7||Math.Abs(ugrid.Y[0]-ugrid.Y[2]-100-ugrid.Gap)>1e-7||ugrid.X[1]!=ugrid.X[3])throw new System.Exception("Uniform grid fixture failed");
+    var regular=new UniformEditGrid(new[]{frame,frame,frame,frame},2,10,new[]{frame,frame,frame,frame});
+    if(Math.Abs(regular.Gap-10)>1e-9)throw new System.Exception("Unexpected gap enlargement");
+    foreach(double scale in new[]{0.01,0.02,0.04,0.05,0.1,1.0}){
+     var d=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(1000,0,0),new Point3d(500,300,0),"",db.Dimstyle);
+     ms.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
+     d.Annotative=AnnotativeStates.False;
+     d.Dimscale=1;d.Dimtxt=250;d.Dimasz=150;d.Dimlfac=1;d.RecomputeDimensionBlock(true);
+     EditTransform(d,Matrix3d.Scaling(scale,Point3d.Origin),tr);
+     if(Math.Abs(d.Measurement*d.Dimlfac-1000)>1e-5||Math.Abs(d.Dimtxt*d.Dimscale-250*scale)>1e-6||Math.Abs(d.Dimasz*d.Dimscale-150*scale)>1e-6)
+      throw new System.Exception("Dimension value/appearance fixture failed: "+scale);
+     EditTransform(d,Matrix3d.Displacement(new Vector3d(100,100,0)),tr);
+     if(Math.Abs(d.Measurement*d.Dimlfac-1000)>1e-5||Math.Abs(d.Dimtxt*d.Dimscale-250*scale)>1e-6)
+      throw new System.Exception("Dimension placement fixture failed: "+scale);
+    }
     tr.Abort(); // fixture never changes project drawings
    }});
-   say("PASS: physical line trim, native crossing MText, outside text and measured envelope fixture");
+   say("PASS: physical line trim, native crossing MText, uniform grid and dimension appearance/value fixtures");
   }
  }
 }
