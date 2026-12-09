@@ -54,7 +54,7 @@ $m=One $m 'public FrameGrid(Extents3d[] frames,int columns,double gap){' 'public
 $old=@'
     Frames=frames;
     int nc=Math.Min(columns,frames.Length),nr=(frames.Length-1)/columns+1;
-    var cw=new double[nc];var rh=new double[nr];
+    var cw=new double[nc];var rh=new double[nr];X=new double[frames.Length];Y=new double[frames.Length];
     for(int i=0;i<frames.Length;i++){
      var f=frames[i];if(!ValidFrame(f))throw new System.Exception("Invalid sheet frame "+(i+1));
      cw[i%columns]=Math.Max(cw[i%columns],f.MaxPoint.X-f.MinPoint.X);
@@ -69,7 +69,7 @@ $new=@'
     Frames=frames;Envelopes=envelopes??frames;
     if(Envelopes.Length!=frames.Length)throw new System.Exception("Envelope count mismatch");
     int nc=Math.Min(columns,frames.Length),nr=(frames.Length-1)/columns+1;
-    var left=new double[nc];var right=new double[nc];var top=new double[nr];var bottom=new double[nr];
+    var left=new double[nc];var right=new double[nc];var top=new double[nr];var bottom=new double[nr];X=new double[frames.Length];Y=new double[frames.Length];
     for(int i=0;i<frames.Length;i++){
      var f=frames[i];var e=Envelopes[i];if(!ValidFrame(f)||!ValidFrame(e))throw new System.Exception("Invalid sheet frame/envelope "+(i+1));
      int col=i%columns,row=i/columns;
