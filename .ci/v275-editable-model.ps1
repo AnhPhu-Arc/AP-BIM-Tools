@@ -4,6 +4,12 @@ $utf8=New-Object System.Text.UTF8Encoding($true,$true)
 function One([string]$s,[string]$a,[string]$b){if(([regex]::Matches($s,[regex]::Escape($a))).Count -ne 1){throw "2.7.5 source mismatch: $a"};return $s.Replace($a,$b)}
 $root=Split-Path $PSScriptRoot -Parent
 Copy-Item -LiteralPath (Join-Path $root 'cad-editable\EditableModel.cs') -Destination (Join-Path $CadExportRoot 'Cad\EditableModel.cs') -Force
+# Core is a separate linked-source project, not the Cad SDK default glob.
+$core=Join-Path $CadExportRoot 'Core\Core.csproj'
+$cs=[IO.File]::ReadAllText($core,$utf8)
+$cs=One $cs '</Project>' ('<ItemGroup><Compile Include="..\Cad\EditableModel.cs" Link="EditableModel.cs" /></ItemGroup>'+[Environment]::NewLine+'</Project>')
+[IO.File]::WriteAllText($core,$cs,$utf8)
+
 $p=Join-Path $CadExportRoot 'Cad\Processor.cs'
 $s=[IO.File]::ReadAllText($p,$utf8)
 $s=One $s 'MergeFlattened(success,merged,v,j.Columns,j.Gap,Say,sheetFrames,sheetEnvelopes,originalClips);' 'MergeEditable(success,merged,v,j.Columns,j.Gap,Say,sheetFrames,sheetEnvelopes,originalClips);'
