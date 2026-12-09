@@ -12,6 +12,7 @@ namespace CadSheetExport {
   sealed class EditBoundary {
    public readonly Point2d[] P;
    public readonly double X0,Y0,X1,Y1,Eps;
+   public readonly bool Rectangle;
    public EditBoundary(Point2d[] p,Matrix3d xf){
     if(p==null||p.Length<2)throw new System.Exception("Invalid viewport clip boundary");
     if(p.Length==2){
@@ -23,8 +24,22 @@ namespace CadSheetExport {
     P=q.ToArray();X0=P.Min(x=>x.X);Y0=P.Min(x=>x.Y);X1=P.Max(x=>x.X);Y1=P.Max(x=>x.Y);
     Eps=Math.Max(1e-7,Math.Max(X1-X0,Y1-Y0)*1e-9);
     if(P.Length<3||X1-X0<=Eps||Y1-Y0<=Eps)throw new System.Exception("Degenerate viewport clip polygon");
+    // Four distinct exact corners in cyclic edge order: never fast-path a
+    // bow-tie, concave polygon or near-rectangular but tilted boundary.
+    if(P.Length==4){
+     var corners=new HashSet<int>();bool axis=true;
+     for(int i=0;i<4;i++){
+      var a=P[i];var b=P[(i+1)%4];
+      bool xlo=a.X==X0,xhi=a.X==X1,ylo=a.Y==Y0,yhi=a.Y==Y1;
+      if(!(xlo||xhi)||!(ylo||yhi)){axis=false;break;}
+      corners.Add((xhi?1:0)+(yhi?2:0));
+      if(!((a.X==b.X)^(a.Y==b.Y)))axis=false;
+     }
+     Rectangle=axis&&corners.Count==4;
+    }
    }
    public bool Inside(double x,double y){
+    if(Rectangle)return x>=X0-Eps&&x<=X1+Eps&&y>=Y0-Eps&&y<=Y1+Eps;
     bool hit=false;
     for(int i=0,j=P.Length-1;i<P.Length;j=i++){
      var a=P[j];var b=P[i];double dx=b.X-a.X,dy=b.Y-a.Y,ls=dx*dx+dy*dy;
@@ -53,6 +68,7 @@ namespace CadSheetExport {
    public int Classify(Extents3d e){
     double a=e.MinPoint.X,b=e.MinPoint.Y,c=e.MaxPoint.X,d=e.MaxPoint.Y;
     if(c<X0-Eps||a>X1+Eps||d<Y0-Eps||b>Y1+Eps)return -1;
+    if(Rectangle)return a>=X0-Eps&&c<=X1+Eps&&b>=Y0-Eps&&d<=Y1+Eps?1:0;
     var corners=new[]{Inside(a,b),Inside(a,d),Inside(c,b),Inside(c,d)};
     bool edge=false,interior=false;
     for(int i=0;i<P.Length;i++){
@@ -83,25 +99,6 @@ namespace CadSheetExport {
    try{return e.GeometricExtents;}
    catch(Autodesk.AutoCAD.Runtime.Exception ex){throw new System.Exception("Cannot measure editable "+e.GetType().Name+" | "+e.Handle,ex);}
   }
-  static Extents3d ClassificationBounds(Entity e){
-   // MText's formatted text box is more informative than its nominal column width.
-   // Keep GeometricExtents for final spacing; never resize or rewrite the text.
-   var text=e as MText;
-   if(text!=null&&!text.BackgroundFill){
-    try{
-     var pts=text.GetBoundingPoints();
-     if(pts.Count>=4){
-      var e0=new Extents3d(pts[0],pts[0]);foreach(Point3d p in pts)e0.AddPoint(p);
-      if(e0.MaxPoint.X-e0.MinPoint.X>1e-9&&e0.MaxPoint.Y-e0.MinPoint.Y>1e-9){
-       // Only use actual formatted bounds to recognize containment; never
-       // discard text based solely on a reduced extent.
-       return e0;
-      }
-     }
-    }catch(Autodesk.AutoCAD.Runtime.Exception){}
-   }
-   return EditBounds(e);
-  }
   static void KeepBoundaryNative(Entity e,Transaction tr,EditStats stats){
    RepairEditableRaster(e,tr);stats.Note(e);stats.Kept++;stats.Order.Add(e.ObjectId);
   }
@@ -119,16 +116,16 @@ namespace CadSheetExport {
   static void EditTransform(Entity e,Matrix3d xf,Transaction tr){
    // Preserve editable linear measurement when projecting a scaled viewport.
    var dim=e as Dimension;
-   double factor=Vector3d.XAxis.TransformBy(xf).Length;
    bool linear=dim is AlignedDimension||dim is RotatedDimension||dim is RadialDimension||dim is DiametricDimension||dim is OrdinateDimension;
+   double factor=linear?Vector3d.XAxis.TransformBy(xf).Length:1;
    double oldLfac=linear?dim.Dimlfac:1;
    var br=e as BlockReference;
-   var att=new Dictionary<ObjectId,Point3d>();
-   if(br!=null)foreach(ObjectId id in br.AttributeCollection){
+   Dictionary<ObjectId,Point3d> att=null;
+   if(br!=null&&br.AttributeCollection.Count>0){att=new Dictionary<ObjectId,Point3d>();foreach(ObjectId id in br.AttributeCollection){
     var ar=tr.GetObject(id,OpenMode.ForRead,false,true) as AttributeReference;if(ar!=null)att[id]=ar.Position;
-   }
+   }}
    e.TransformBy(xf);
-   if(br!=null)foreach(var item in att){
+   if(att!=null)foreach(var item in att){
     var ar=(AttributeReference)tr.GetObject(item.Key,OpenMode.ForWrite,false,true);
     var expected=item.Value.TransformBy(xf);
     if(ar.Position.DistanceTo(expected)>1e-6){
@@ -273,11 +270,6 @@ namespace CadSheetExport {
    // Indivisible native objects stay whole instead of aborting or silently
    // losing text, dimensions, hatch or attribute semantics. The final sheet
    // envelope is measured again before placement; report all such decisions.
-   if(e is MText && boundary.Classify(ClassificationBounds(e))==1 && relation!=1){
-    // Still record this conservative overflow: full geometric extent can be
-    // larger than the visible glyph bounds.
-    KeepBoundaryNative(e,tr,stats);return;
-   }
    KeepBoundaryNative(e,tr,stats);
   }
   static void EditPaperEntity(Entity e,Transaction tr,EditStats stats){
@@ -313,6 +305,7 @@ namespace CadSheetExport {
   }
   static void MergeEditable(List<SheetItem> sheets,string path,DwgVersion version,int columns,double gap,Action<string> say,Dictionary<string,Extents3d> frames,Dictionary<string,Extents3d> envelopes,Dictionary<string,Point2d[]> clips){
    if(sheets.Count==0||frames==null||envelopes==null||clips==null)throw new System.Exception("Editable Model inputs missing");
+   var total=System.Diagnostics.Stopwatch.StartNew();
    CheckGridMath();
    var measured=sheets.Select(s=>envelopes[s.FinalDwg]).ToArray();
    var sheetObjects=new List<List<ObjectId>>();
@@ -322,6 +315,8 @@ namespace CadSheetExport {
    using(var target=new Database(true,true)){
     for(int i=0;i<sheets.Count;i++){
      var sheet=sheets[i];var stats=new EditStats{Sheet=sheet.Number};
+     var sheetClock=System.Diagnostics.Stopwatch.StartNew();
+     say("EDITABLE PROCESS "+(i+1)+"/"+sheets.Count+" | "+sheet.Number);
      try{
       using(var src=Open(sheet.FinalDwg))using(var st=src.TransactionManager.StartTransaction()){
        var sbt=(BlockTable)st.GetObject(src.BlockTableId,OpenMode.ForRead);
@@ -354,8 +349,7 @@ namespace CadSheetExport {
          }
         }
         if(stats.Order.Count==0)throw new System.Exception("No visible editable entities in sheet");
-        var order=(DrawOrderTable)dt.GetObject(ms.DrawOrderTableId,OpenMode.ForWrite);
-        order.MoveToTop(new ObjectIdCollection(stats.Order.ToArray()));
+        // Defer global draw order until all sheet entity IDs are collected.
         foreach(ObjectId id in stats.Order){
          var e=EditEntity(dt,id,OpenMode.ForRead);measured[i].AddExtents(EditBounds(e));
         }
@@ -364,12 +358,14 @@ namespace CadSheetExport {
       }
       sheetObjects.Add(new List<ObjectId>(stats.Order));
       if(stats.NativeBoundary.Count>0)say("EDITABLE NATIVE RETAINED | "+sheet.Number+" | "+string.Join(", ",stats.NativeBoundary.OrderBy(k=>k.Key).Select(k=>k.Key+"="+k.Value)));
-      say("EDITABLE SHEET "+sheet.Number+" | row="+(i/columns+1)+" | col="+(i%columns+1)+" | native="+stats.Kept+" | trimmed="+stats.Trimmed+" | outside="+stats.Outside+" | expanded="+stats.Expanded);
+      say("EDITABLE SHEET "+sheet.Number+" | row="+(i/columns+1)+" | col="+(i%columns+1)+" | native="+stats.Kept+" | trimmed="+stats.Trimmed+" | outside="+stats.Outside+" | expanded="+stats.Expanded+" | ms="+sheetClock.ElapsedMilliseconds);
      }catch(System.Exception ex){throw new System.Exception("EDITABLE MODEL | "+sheet.Number+" | "+ex.Message,ex);}
     }
     if(used.Count!=clips.Count)throw new System.Exception("Editable viewport count mismatch "+used.Count+" / "+clips.Count);
     // FrameGrid uses the measured extents of the actual editable entities,
     // including whole annotations crossing a viewport. No XCLIP wrapper.
+    say("PERF editable geometry ms="+total.ElapsedMilliseconds);
+    var placementClock=System.Diagnostics.Stopwatch.StartNew();
     var grid=new FrameGrid(frameList,columns,gap,measured);
     for(int i=0;i<sheets.Count;i++){
      var shift=Matrix3d.Displacement(grid.Insert(i)-Point3d.Origin);
@@ -385,6 +381,25 @@ namespace CadSheetExport {
      }});
      say("EDITABLE PLACED "+sheets[i].Number+" | "+grid.Insert(i)+" | envelope="+envelope);
     }
+    say("PERF editable placement ms="+placementClock.ElapsedMilliseconds);
+    var orderClock=System.Diagnostics.Stopwatch.StartNew();
+    // MoveToTop is now called once, in the same bottom-to-top sequence of
+    // entities as the previous per-sheet calls. Retain original sheet order.
+    InDb(target,()=>{using(var tr=target.TransactionManager.StartTransaction()){
+     var bt=(BlockTable)tr.GetObject(target.BlockTableId,OpenMode.ForRead);
+     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
+     var order=(DrawOrderTable)tr.GetObject(ms.DrawOrderTableId,OpenMode.ForWrite);
+     var desired=sheetObjects.SelectMany(x=>x).ToArray();
+     order.MoveToTop(new ObjectIdCollection(desired));
+     var actual=order.GetFullDrawOrder(0).Cast<ObjectId>().ToArray();
+     if(!actual.SequenceEqual(desired)){
+      // Defensive fallback if this host orders a large collection differently.
+      foreach(var ids in sheetObjects)order.MoveToTop(new ObjectIdCollection(ids.ToArray()));
+      say("PERF draw order fallback per sheet");
+     }
+     tr.Commit();
+    }});
+    say("PERF draw order ms="+orderClock.ElapsedMilliseconds+" | entities="+expected.Count);
     // Remove unreferenced generated block definitions. The ordinary symbol and
     // title-block definitions remain usable. Do not purge arbitrary user styles.
     InDb(target,()=>{using(var tr=target.TransactionManager.StartTransaction()){
@@ -398,10 +413,18 @@ namespace CadSheetExport {
      foreach(ObjectId id in candidates){var def=(BlockTableRecord)tr.GetObject(id,OpenMode.ForWrite);def.Erase();}
      tr.Commit();
     }});
-    VerifyEditableModel(target,expected,say);
+    // Every placed entity was checked against its measured envelope above.
+    // Keep the complete persisted-DWG verification below (no duplicate
+    // global read/extent traversal immediately before saving).
+    var saveClock=System.Diagnostics.Stopwatch.StartNew();
+    say("EDITABLE SAVE | "+expected.Count+" entities");
     target.SaveAs(path,version);
+    say("PERF editable save ms="+saveClock.ElapsedMilliseconds);
    }
+   var verifyClock=System.Diagnostics.Stopwatch.StartNew();
+   say("EDITABLE REOPEN VERIFY");
    using(var check=Open(path))VerifyEditableModel(check,expected,say);
+   say("PERF editable reopen ms="+verifyClock.ElapsedMilliseconds+" | total ms="+total.ElapsedMilliseconds);
    say("MODEL VERIFIED: "+sheets.Count+" editable sheets");
   }
   static void EditableGeometryProbe(Database db,Action<string> say){
@@ -409,6 +432,13 @@ namespace CadSheetExport {
     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
     var clip=new EditBoundary(new[]{new Point2d(0,0),new Point2d(100,100)},Matrix3d.Identity);
+    // Fast rectangle and conservative polygon-path checks.
+    if(!clip.Rectangle||clip.Classify(new Extents3d(new Point3d(0,0,0),new Point3d(100,100,0)))!=1||
+       clip.Classify(new Extents3d(new Point3d(101,1,0),new Point3d(120,10,0)))!=-1||
+       clip.Classify(new Extents3d(new Point3d(90,10,0),new Point3d(120,20,0)))!=0)
+     throw new System.Exception("Rectangle fast-path classification fixture failed");
+    var concave=new EditBoundary(new[]{new Point2d(0,0),new Point2d(100,0),new Point2d(100,100),new Point2d(50,50),new Point2d(0,100)},Matrix3d.Identity);
+    if(concave.Rectangle||concave.Inside(new Point3d(50,90,0)))throw new System.Exception("Concave clip fixture failed");
     var line=new Line(new Point3d(-10,50,0),new Point3d(120,50,0));line.ColorIndex=3;
     var id=ms.AppendEntity(line);tr.AddNewlyCreatedDBObject(line,true);
     var stats=new EditStats();EditPhysicalEntity(db,tr,ms,id,clip,stats,0);
