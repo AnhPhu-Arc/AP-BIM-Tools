@@ -1,8 +1,8 @@
-name: Build AP BIM Tools Full and CAD Export Standalone 2.7.1 RC
+name: Build AP BIM Tools Full and CAD Export Standalone 2.7.2 RC
 on:
   workflow_dispatch:
   push:
-    branches: [feature/cad-export-v271-settings]
+    branches: [feature/cad-export-v272-model-envelope]
 permissions:
   contents: read
 jobs:
@@ -91,7 +91,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & '.\.ci\v268-build-qualification.ps1'
 
-      - name: Stage all CAD Export host versions for 2.7.1 RC
+      - name: Stage all CAD Export host versions for 2.7.2 RC
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
@@ -110,23 +110,23 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-      - name: Build 2.7.1 multi-host Standalone RC
+      - name: Build 2.7.2 multi-host Standalone RC
         shell: powershell
         run: '& ".\.ci\v270-build-standalone.ps1"'
 
-      - name: Build 2.7.1 multi-host Full RC
+      - name: Build 2.7.2 multi-host Full RC
         shell: powershell
         run: '& ".\.ci\v270-build-full.ps1"'
 
       - name: Upload verified candidate installers
         uses: actions/upload-artifact@v4
         with:
-          name: AP-BIM-Tools-2.7.1-RC-Multihost
+          name: AP-BIM-Tools-2.7.2-RC-Multihost
           path: |
-            output/AP-CAD-Export-2.7.1-Standalone-RC.msi
-            output/AP-BIM-Tools-2.7.1-Full-RC.msi
-            output/Standalone-271-SHA256.txt
-            output/Standalone-271-Payload.csv
-            output/Full-271-SHA256.txt
+            output/AP-CAD-Export-2.7.2-Standalone-RC.msi
+            output/AP-BIM-Tools-2.7.2-Full-RC.msi
+            output/Standalone-272-SHA256.txt
+            output/Standalone-272-Payload.csv
+            output/Full-272-SHA256.txt
           if-no-files-found: error
           retention-days: 90
