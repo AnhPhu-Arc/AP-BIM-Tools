@@ -172,7 +172,7 @@ namespace CadSheetExport {
      InheritBlockStyle(e,br);EditTransform(e,br.BlockTransform,tr);RepairEditableRaster(e,tr);output.Add(newid);
     }
    }
-   br.UpgradeOpen();br.Erase();stats.Expanded++;
+   if(!br.IsWriteEnabled)br.UpgradeOpen();br.Erase();stats.Expanded++;
    return output;
   }
   static bool CurveSamplesInside(Curve curve,EditBoundary boundary){
@@ -207,7 +207,7 @@ namespace CadSheetExport {
    var cuts=ClipCurveParameters(curve,boundary);
    if(cuts.Count==0){
     if(CurveSamplesInside(curve,boundary)){stats.Kept++;stats.Order.Add(curve.ObjectId);return;}
-    if(!CurveInteriorSample(curve,boundary)){curve.UpgradeOpen();curve.Erase();stats.Outside++;return;}
+    if(new[]{0.05,0.1,0.25,0.5,0.75,0.9,0.95}.All(f=>!boundary.Inside(curve.GetPointAtParameter(curve.StartParam+(curve.EndParam-curve.StartParam)*f)))){if(!curve.IsWriteEnabled)curve.UpgradeOpen();curve.Erase();stats.Outside++;return;}
     throw new System.Exception("Ambiguous curve at viewport boundary | "+curve.Handle);
    }
    var pars=new DoubleCollection(cuts.ToArray());
@@ -218,11 +218,11 @@ namespace CadSheetExport {
     if(part==null){obj.Dispose();throw new System.Exception("Curve split returned non-curve");}
     if(!CurveInteriorSample(part,boundary)){part.Dispose();continue;}
     if(!CurveSamplesInside(part,boundary)){part.Dispose();throw new System.Exception("Curve trim verification failed | "+curve.Handle);}
+    var id=model.AppendEntity(part);tr.AddNewlyCreatedDBObject(part,true);
     part.SetPropertiesFrom(curve);
-    using(var data=curve.XData){if(data!=null)part.XData=data;}
-    var id=model.AppendEntity(part);tr.AddNewlyCreatedDBObject(part,true);stats.Order.Add(id);n++;
+    using(var data=curve.XData){if(data!=null)part.XData=data;}stats.Order.Add(id);n++;
    }
-   curve.UpgradeOpen();curve.Erase();stats.Trimmed++;if(n==0)stats.Outside++;
+   if(!curve.IsWriteEnabled)curve.UpgradeOpen();curve.Erase();stats.Trimmed++;if(n==0)stats.Outside++;
   }
   static void EditPhysicalEntity(Database db,Transaction tr,BlockTableRecord model,ObjectId id,EditBoundary boundary,EditStats stats,int depth){
    if(depth>32)throw new System.Exception("Editable block nesting limit");
@@ -250,6 +250,7 @@ namespace CadSheetExport {
    throw new System.Exception("Object intersects viewport boundary; native type cannot be guaranteed: "+e.GetType().Name+" | "+e.Handle);
   }
   static void EditPaperEntity(Entity e,Transaction tr,EditStats stats){
+   if(!e.Visible){e.Erase();stats.Outside++;return;}
    if(e is BlockReference br)CheckUnclippedBlock(br,tr,new HashSet<ObjectId>(),0);
    if(e is Viewport||e is ProxyEntity||e is Ole2Frame||e is UnderlayReference)throw new System.Exception("Unsupported paper entity "+e.GetType().Name+" | "+e.Handle);
    RepairEditableRaster(e,tr);stats.Kept++;stats.Order.Add(e.ObjectId);
