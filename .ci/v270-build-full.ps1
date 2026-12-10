@@ -27,17 +27,63 @@ var cseDirs = System.IO.Directory.GetDirectories(System.IO.Path.Combine(stage,"D
 var headlessDirs = System.IO.Directory.GetDirectories(System.IO.Path.Combine(stage,"Headless"))
     .Select(p => new Dir(System.IO.Path.GetFileName(p), new Files(cseFeature,System.IO.Path.Combine(p,"*.*")))).ToArray();
 project.Dirs = project.Dirs.Concat(new[] { new Dir(@"%CommonAppDataFolder%\Autodesk\ApplicationPlugins", cseDirs), new Dir(@"%ProgramFiles%\AP-BIM Tools\CAD Engine", headlessDirs) }).ToArray();
+
+project.WixSourceGenerated += doc =>
+{
+    var pkg = doc.Descendants().Single(x => x.Name.LocalName == "Package");
+    var ns = pkg.Name.Namespace;
+    var upgrade = pkg.Elements().Single(x => x.Name.LocalName == "MajorUpgrade");
+    upgrade.SetAttributeValue("AllowSameVersionUpgrades", "yes");
+    upgrade.SetAttributeValue("MigrateFeatures", "no");
+    upgrade.SetAttributeValue("Schedule", "afterInstallInitialize");
+    var roam = pkg.Descendants().SingleOrDefault(x => (x.Name.LocalName == "StandardDirectory" || x.Name.LocalName == "Directory") && (string)x.Attribute("Id") == "AppDataFolder");
+    if (roam == null)
+    {
+        roam = new System.Xml.Linq.XElement(ns+"StandardDirectory", new System.Xml.Linq.XAttribute("Id","AppDataFolder"));
+        pkg.Add(roam);
+    }
+    System.Func<System.Xml.Linq.XElement,string,string,System.Xml.Linq.XElement> dir = (parent,id,name) =>
+    {
+        var d = new System.Xml.Linq.XElement(ns+"Directory",new System.Xml.Linq.XAttribute("Id",id),new System.Xml.Linq.XAttribute("Name",name));
+        parent.Add(d); return d;
+    };
+    var addins = dir(dir(dir(roam,"ApLegacyAutodesk","Autodesk"),"ApLegacyRevit","Revit"),"ApLegacyAddins","Addins");
+    var manifestFiles = pkg.Descendants().Where(x => x.Name.LocalName == "File" &&
+       (string.Equals((string)x.Attribute("Name"),"zzz.AP.BimTools.CadExport.addin",System.StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(System.IO.Path.GetFileName((string)x.Attribute("Source") ?? ""),"zzz.AP.BimTools.CadExport.addin",System.StringComparison.OrdinalIgnoreCase))).ToArray();
+    if (manifestFiles.Length != 5) throw new System.Exception("Full CAD manifest count mismatch: "+manifestFiles.Length);
+    var seen = new System.Collections.Generic.HashSet<int>();
+    foreach(var file in manifestFiles)
+    {
+        var source = (string)file.Attribute("Source") ?? "";
+        int year;
+        if(!int.TryParse(System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(source)),out year) || year<2023 || year>2027)
+        {
+            var yearDir = file.Ancestors().FirstOrDefault(x => x.Name.LocalName=="Directory" &&
+                new[]{"2023","2024","2025","2026","2027"}.Contains((string)x.Attribute("Name")));
+            if(yearDir==null || !int.TryParse((string)yearDir.Attribute("Name"),out year))
+                throw new System.Exception("Cannot identify Full CAD manifest year: "+source);
+        }
+        if(!seen.Add(year)) throw new System.Exception("Duplicate Full CAD manifest year "+year);
+        var comp = file.Ancestors().First(x=>x.Name.LocalName=="Component");
+        var d = dir(addins,"ApLegacyYear"+year,year.ToString());
+        foreach(var entry in new[]{new[]{"ApLegacyUserFull","AP.BimTools.addin"},new[]{"ApLegacyUserCad","zzz.AP.BimTools.CadExport.addin"}})
+            comp.Add(new System.Xml.Linq.XElement(ns+"RemoveFile",new System.Xml.Linq.XAttribute("Id",entry[0]+year),
+                new System.Xml.Linq.XAttribute("Name",entry[1]),new System.Xml.Linq.XAttribute("Directory",(string)d.Attribute("Id")),new System.Xml.Linq.XAttribute("On","install")));
+    }
+};
+
 '@
 $src=$src.Substring(0,$start)+$block+[Environment]::NewLine+$src.Substring($end)
 [IO.File]::WriteAllText($installer,$src,$utf8)
 $env:PATH=(Join-Path $work 'wix')+';'+$env:PATH
-& dotnet run --project '.\install\Installer.csproj' -- '2.7.12' @publish
-if($LASTEXITCODE -ne 0){throw 'Full 2.7.12 WixSharp build failed'}
-$msi=Join-Path $root 'output\AP-BIM-Tools-2.7.12.msi'
-if(!(Test-Path $msi)){throw 'Full 2.7.12 MSI not found'}
-$rc=Join-Path $root 'output\AP-BIM-Tools-2.7.12-Full-RC.msi'
+& dotnet run --project '.\install\Installer.csproj' -- '2.7.13' @publish
+if($LASTEXITCODE -ne 0){throw 'Full 2.7.13 WixSharp build failed'}
+$msi=Join-Path $root 'output\AP-BIM-Tools-2.7.13.msi'
+if(!(Test-Path $msi)){throw 'Full 2.7.13 MSI not found'}
+$rc=Join-Path $root 'output\AP-BIM-Tools-2.7.13-Full-RC.msi'
 Move-Item -LiteralPath $msi -Destination $rc -Force
-$extract=Join-Path $work 'full-2712-admin-extract'
+$extract=Join-Path $work 'full-2713-admin-extract'
 New-Item -ItemType Directory -Force $extract|Out-Null
 $p=Start-Process msiexec.exe -ArgumentList @('/a',('"'+$rc+'"'),'/qn',('TARGETDIR="'+$extract+'"'),'/norestart') -Wait -PassThru
 if($p.ExitCode -ne 0){throw "Full MSI administrative extraction failed: $($p.ExitCode)"}
@@ -51,5 +97,5 @@ if(@($actual|Where-Object {$_.Name -eq 'AP.BimTools.dll'}).Count -ne 5){throw 'F
 if(@($actual|Where-Object {$_.Name -eq 'zzz.AP.BimTools.CadExport.addin'}).Count -ne 5){throw 'Full MSI must contain all 5 CAD manifests'}
 if(@($actual|Where-Object {$_.Name -match '^(RevitAPI(UI)?|acmgd|accoremgd|acdbmgd|AcSmComponents)\.dll$'}).Count){throw 'Unexpected vendor reference packaged'}
 $hash=(Get-FileHash -LiteralPath $rc).Hash.ToLowerInvariant()
-"$hash  AP-BIM-Tools-2.7.12-Full-RC.msi"|Set-Content -LiteralPath (Join-Path $root 'output\Full-2712-SHA256.txt') -Encoding ASCII
+"$hash  AP-BIM-Tools-2.7.13-Full-RC.msi"|Set-Content -LiteralPath (Join-Path $root 'output\Full-2713-SHA256.txt') -Encoding ASCII
 Write-Host "Full multi-host candidate payload PASS: $rc"

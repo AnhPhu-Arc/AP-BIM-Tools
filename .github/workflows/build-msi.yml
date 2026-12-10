@@ -1,8 +1,8 @@
-name: Build AP BIM Tools Full and CAD Export Standalone 2.7.12 RC
+name: Build AP BIM Tools Full and CAD Export Standalone 2.7.13 RC
 on:
   workflow_dispatch:
   push:
-    branches: [feature/cad-export-v2712-dim-tick-gap]
+    branches: [feature/cad-export-v2713-installer-cleanup]
 permissions:
   contents: read
 jobs:
@@ -95,7 +95,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & '.\.ci\v268-build-qualification.ps1'
 
-      - name: Stage all CAD Export host versions for 2.7.12 RC
+      - name: Stage all CAD Export host versions for 2.7.13 RC
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
@@ -114,34 +114,47 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-      - name: Build 2.7.12 multi-host Standalone RC
+      - name: Build 2.7.13 multi-host Standalone RC
         shell: powershell
         run: '& ".\.ci\v270-build-standalone.ps1"'
+
+      - name: Build 2.7.13 multi-host Full RC
+        shell: powershell
+        run: '& ".\.ci\v270-build-full.ps1"'
+
+      - name: Test real MSI installation and edition switching
+        shell: powershell
+        run: '& ".\.ci\v2713-test-edition-switch.ps1"'
+
+      - name: Upload installer test logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AP-BIM-Tools-2.7.13-Installer-Test-Report
+          path: output/installer-tests/
+          if-no-files-found: warn
+          retention-days: 90
 
       - name: Upload verified CAD Export Standalone installer only
         uses: actions/upload-artifact@v4
         with:
-          name: AP-CAD-Export-2.7.12-Standalone-RC
+          name: AP-CAD-Export-2.7.13-Standalone-RC
           path: |
-            output/AP-CAD-Export-2.7.12-Standalone-RC.msi
-            output/Standalone-2712-SHA256.txt
-            output/Standalone-2712-Payload.csv
+            output/AP-CAD-Export-2.7.13-Standalone-RC.msi
+            output/Standalone-2713-SHA256.txt
+            output/Standalone-2713-Payload.csv
           if-no-files-found: error
           retention-days: 90
-
-      - name: Build 2.7.12 multi-host Full RC
-        shell: powershell
-        run: '& ".\.ci\v270-build-full.ps1"'
 
       - name: Upload verified combined download
         uses: actions/upload-artifact@v4
         with:
-          name: AP-BIM-Tools-2.7.12-RC-Multihost
+          name: AP-BIM-Tools-2.7.13-RC-Multihost
           path: |
-            output/AP-CAD-Export-2.7.12-Standalone-RC.msi
-            output/AP-BIM-Tools-2.7.12-Full-RC.msi
-            output/Standalone-2712-SHA256.txt
-            output/Standalone-2712-Payload.csv
-            output/Full-2712-SHA256.txt
+            output/AP-CAD-Export-2.7.13-Standalone-RC.msi
+            output/AP-BIM-Tools-2.7.13-Full-RC.msi
+            output/Standalone-2713-SHA256.txt
+            output/Standalone-2713-Payload.csv
+            output/Full-2713-SHA256.txt
           if-no-files-found: error
           retention-days: 90
