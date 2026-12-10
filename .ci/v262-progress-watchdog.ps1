@@ -78,6 +78,8 @@ $new=@'
     var clock=System.Diagnostics.Stopwatch.StartNew();
     var lastProgress=clock.Elapsed;var lastPoll=TimeSpan.FromSeconds(-2);
     string lastSignature="";TimeSpan? terminalAt=null;bool publishWarned=false;
+    TimeSpan lastCpu=TimeSpan.Zero,lastCpuActive=clock.Elapsed;
+    try{lastCpu=proc.TotalProcessorTime;}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
     while(!proc.WaitForExit(250)){
      pulse();
      if(clock.Elapsed-lastPoll<TimeSpan.FromSeconds(1))continue;
@@ -97,12 +99,24 @@ $new=@'
       if(f.Exists)signature.Append('|').Append(f.Length).Append(':').Append(f.LastWriteTimeUtc.Ticks);
      }
      string current=signature.ToString();
-     if(current!=lastSignature){lastSignature=current;lastProgress=clock.Elapsed;}
+     if(current!=lastSignature){lastSignature=current;lastProgress=clock.Elapsed;lastCpuActive=clock.Elapsed;}
      bool cancelled=File.Exists(Path.Combine(work,"cancel.request"));
-     bool idle=clock.Elapsed-lastProgress>TimeSpan.FromMinutes(3);
+     // Native CAD calls may run for minutes without managed log callbacks.
+     // Extend only identified heavy Model C stages, with observed CPU work
+     // and a hard 30-minute no-log ceiling; user cancellation stays immediate.
+     string tail=TailLine(Path.Combine(work,"cad_process.log"));
+     string workerPhase=TailLine(Path.Combine(work,"phase.txt"));
+     bool heavy=workerPhase=="PROJECT / MERGE MODEL"&&new[]{"EDITABLE ORDER ","EDITABLE PURGE ","EDITABLE SAVE","EDITABLE REOPEN "}.Any(marker=>tail.Contains(marker));
+     try{
+      proc.Refresh();var cpu=proc.TotalProcessorTime;
+      if(cpu-lastCpu>=TimeSpan.FromMilliseconds(100))lastCpuActive=clock.Elapsed;
+      lastCpu=cpu;
+     }catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
+     bool active=clock.Elapsed-lastCpuActive<TimeSpan.FromMinutes(3);
+     bool idle=clock.Elapsed-lastProgress>TimeSpan.FromMinutes(3)&&(!heavy||!active||clock.Elapsed-lastProgress>TimeSpan.FromMinutes(30));
      bool startup=clock.Elapsed>TimeSpan.FromMinutes(3)&&(phase=="LAUNCHED"||phase=="LOADER_READY");
      if(cancelled||idle||startup){
-      string reason=cancelled?"Đã dừng theo yêu cầu":startup?"Engine không xác nhận khởi động":"Không có tiến độ CAD trong 180 giây";
+      string reason=cancelled?"Đã dừng theo yêu cầu":startup?"Engine không xác nhận khởi động":heavy?"CAD không tiến triển (kiểm tra hoạt động CPU / giới hạn công đoạn)":"Không có tiến độ CAD trong 180 giây";
       if(StopBeforePublish(proc,work,reason))break;
       // Publishing has begun. Preserve the transaction and give an explicit
       // diagnostic rather than force-killing a process with live DWG/DST backups.

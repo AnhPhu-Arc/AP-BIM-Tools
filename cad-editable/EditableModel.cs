@@ -94,6 +94,7 @@ namespace CadSheetExport {
    public double? DimRaw;
    public double DimFactor,DimAppearance;
    public string DimText;
+   public int SheetIndex,DrawRank;
   }
   static Entity EditEntity(Transaction tr,ObjectId id,OpenMode mode){
    return tr.GetObject(id,mode,false,true) as Entity;
@@ -387,6 +388,88 @@ namespace CadSheetExport {
   static Extents3d ShiftEnvelope(Extents3d e,Matrix3d transform){
    return new Extents3d(e.MinPoint.TransformBy(transform),e.MaxPoint.TransformBy(transform));
   }
+  // Only relative order WITHIN a sheet affects rendering. Sheet envelopes
+  // are disjoint, so moving half a million entities to the top is unnecessary.
+  // The AutoCAD MoveToTop API preserves their old relative order, not input order.
+  static HashSet<int> FindOrderMismatches(ObjectIdCollection actual,List<List<ObjectId>> groups){
+   var ranks=new Dictionary<ObjectId,Tuple<int,int>>();
+   int count=0;
+   for(int i=0;i<groups.Count;i++)for(int j=0;j<groups[i].Count;j++){
+    ranks.Add(groups[i][j],Tuple.Create(i,j));count++;
+   }
+   var next=new int[groups.Count];var bad=new HashSet<int>();int seen=0;
+   var visited=new HashSet<ObjectId>();
+   foreach(ObjectId id in actual){
+    Tuple<int,int> r;
+    if(!ranks.TryGetValue(id,out r)||!visited.Add(id))throw new System.Exception("Unexpected/duplicate entity in draw order");
+    if(r.Item2!=next[r.Item1])bad.Add(r.Item1);
+    next[r.Item1]++;seen++;
+   }
+   if(seen!=count||next.Where((n,i)=>n!=groups[i].Count).Any())throw new System.Exception("Draw order entity count mismatch "+seen+" / "+count);
+   return bad;
+  }
+  static void FixSheetDrawOrder(Database db,List<List<ObjectId>> groups,Action<string> say){
+   say("EDITABLE ORDER SCAN BEGIN | entities="+groups.Sum(x=>x.Count));
+   using(var tr=db.TransactionManager.StartTransaction()){
+    var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+    var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
+    var order=(DrawOrderTable)tr.GetObject(ms.DrawOrderTableId,OpenMode.ForRead);
+    var bad=FindOrderMismatches(order.GetFullDrawOrder(0),groups);
+    say("EDITABLE ORDER SCAN OK | repair="+bad.Count+"/"+groups.Count);
+    if(bad.Count>0){
+     order.UpgradeOpen();
+     int done=0;
+     foreach(int i in bad.OrderBy(x=>x)){
+      say("EDITABLE ORDER REPAIR "+(done+1)+"/"+bad.Count+" | sheet="+(i+1)+" | entities="+groups[i].Count);
+      // This API actually sorts the supplied IDs into their existing slots
+      // in the specified order. Never change ordering of other sheets.
+      order.SetRelativeDrawOrder(new ObjectIdCollection(groups[i].ToArray()));
+      done++;
+      say("EDITABLE ORDER REPAIR OK "+done+"/"+bad.Count);
+     }
+     say("EDITABLE ORDER VERIFY BEGIN");
+     var remaining=FindOrderMismatches(order.GetFullDrawOrder(0),groups);
+     if(remaining.Count!=0)throw new System.Exception("Sheet relative draw order verification failed | sheets="+string.Join(",",remaining.Select(i=>(i+1).ToString())));
+    }
+    say("EDITABLE ORDER COMMIT BEGIN");
+    tr.Commit();
+   }
+   say("EDITABLE ORDER VERIFIED | sheets="+groups.Count);
+  }
+  static void VerifyPersistedDrawOrder(BlockTableRecord ms,Transaction tr,Dictionary<string,EditRecord> expected,Action<string> say){
+   say("EDITABLE REOPEN ORDER SCAN | entities="+expected.Count);
+   var order=(DrawOrderTable)tr.GetObject(ms.DrawOrderTableId,OpenMode.ForRead);
+   var next=new Dictionary<int,int>();
+   int n=0;
+   foreach(ObjectId id in order.GetFullDrawOrder(0)){
+    EditRecord rec;
+    if(!expected.TryGetValue(id.Handle.ToString(),out rec))throw new System.Exception("Unexpected persisted draw order handle");
+    int rank;next.TryGetValue(rec.SheetIndex,out rank);
+    if(rank!=rec.DrawRank)throw new System.Exception("Persisted sheet draw order changed | sheet="+(rec.SheetIndex+1)+" | handle="+id.Handle);
+    next[rec.SheetIndex]=rank+1;
+    n++;
+    if(n%25000==0)say("EDITABLE REOPEN ORDER CHECK "+n+"/"+expected.Count);
+   }
+   if(n!=expected.Count)throw new System.Exception("Persisted draw order count mismatch");
+  }
+  static void RelativeOrderProbe(Action<string> say){
+   using(var db=new Database(true,true)){
+    var groups=new List<List<ObjectId>>{new List<ObjectId>(),new List<ObjectId>()};
+    InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+     // Interleave two disjoint sheets, deliberately reverse first sheet.
+     for(int i=0;i<12;i++){
+      var line=new Line(new Point3d(i%2*1000,i,0),new Point3d(i%2*1000+10,i,0));
+      var id=ms.AppendEntity(line);tr.AddNewlyCreatedDBObject(line,true);
+      groups[i%2].Add(id);
+     }
+     groups[0].Reverse();tr.Commit();
+    }});
+    InDb(db,()=>FixSheetDrawOrder(db,groups,say));
+   }
+   say("PASS: per-sheet relative draw order fixture");
+  }
   static void VerifyEditableModel(Database db,Dictionary<string,EditRecord> expected,Action<string> say){
    using(var tr=db.TransactionManager.StartTransaction()){
     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
@@ -406,8 +489,10 @@ namespace CadSheetExport {
        throw new System.Exception("Reopened Dimension definition/scale changed | "+DimDiagnostics(d,1,rec.DimRaw,raw,rec.DimFactor));
      }
      n++;
+     if(n%25000==0)say("EDITABLE REOPEN ENTITY CHECK "+n+"/"+expected.Count);
     }
     if(n!=expected.Count)throw new System.Exception("Editable output count changed: "+n+" / "+expected.Count);
+    VerifyPersistedDrawOrder(ms,tr,expected,say);
     say("EDITABLE MODEL REOPEN OK | entities="+n+" | no active generated XCLIP");
    }
   }
@@ -517,12 +602,13 @@ namespace CadSheetExport {
      var shift=Matrix3d.Displacement(grid.Insert(i)-Point3d.Origin);
      var envelope=ShiftEnvelope(grid.Envelopes[i],shift);
      InDb(target,()=>{using(var dt=target.TransactionManager.StartTransaction()){
+      int drawRank=0;
       foreach(var id in sheetObjects[i]){
        var e=EditEntity(dt,id,OpenMode.ForWrite);
        if(e==null)throw new System.Exception("Missing editable entity during placement");
        EditTransform(e,shift,dt);CheckWithinEnvelope(e,envelope);
        string handle=e.Handle.ToString();
-       var record=new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope};
+       var record=new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope,SheetIndex=i,DrawRank=drawRank++};
        var d=e as Dimension;if(d!=null){record.DimRaw=RawDimLength(d);record.DimFactor=d.Dimlfac;record.DimAppearance=d.Dimscale;record.DimText=d.DimensionText??"";}
        expected.Add(handle,record);
       }
@@ -532,23 +618,9 @@ namespace CadSheetExport {
     }
     say("PERF editable placement ms="+placementClock.ElapsedMilliseconds);
     var orderClock=System.Diagnostics.Stopwatch.StartNew();
-    // MoveToTop is now called once, in the same bottom-to-top sequence of
-    // entities as the previous per-sheet calls. Retain original sheet order.
-    InDb(target,()=>{using(var tr=target.TransactionManager.StartTransaction()){
-     var bt=(BlockTable)tr.GetObject(target.BlockTableId,OpenMode.ForRead);
-     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
-     var order=(DrawOrderTable)tr.GetObject(ms.DrawOrderTableId,OpenMode.ForWrite);
-     var desired=sheetObjects.SelectMany(x=>x).ToArray();
-     order.MoveToTop(new ObjectIdCollection(desired));
-     var actual=order.GetFullDrawOrder(0).Cast<ObjectId>().ToArray();
-     if(!actual.SequenceEqual(desired)){
-      // Defensive fallback if this host orders a large collection differently.
-      foreach(var ids in sheetObjects)order.MoveToTop(new ObjectIdCollection(ids.ToArray()));
-      say("PERF draw order fallback per sheet");
-     }
-     tr.Commit();
-    }});
+    InDb(target,()=>FixSheetDrawOrder(target,sheetObjects,say));
     say("PERF draw order ms="+orderClock.ElapsedMilliseconds+" | entities="+expected.Count);
+    say("EDITABLE PURGE BEGIN");
     // Remove unreferenced generated block definitions. The ordinary symbol and
     // title-block definitions remain usable. Do not purge arbitrary user styles.
     InDb(target,()=>{using(var tr=target.TransactionManager.StartTransaction()){
@@ -565,6 +637,7 @@ namespace CadSheetExport {
     // Every placed entity was checked against its measured envelope above.
     // Keep the complete persisted-DWG verification below (no duplicate
     // global read/extent traversal immediately before saving).
+    say("EDITABLE PURGE OK");
     var saveClock=System.Diagnostics.Stopwatch.StartNew();
     say("EDITABLE SAVE | "+expected.Count+" entities");
     target.SaveAs(path,version);
@@ -698,6 +771,7 @@ namespace CadSheetExport {
    }});
    say("PASS: physical line trim, native crossing MText, uniform grid and dimension appearance/value fixtures");
    PersistedDimProbe(say);
+   RelativeOrderProbe(say);
   }
  }
 }
