@@ -32,6 +32,23 @@ project.WixSourceGenerated += doc =>
 {
     var pkg = doc.Descendants().Single(x => x.Name.LocalName == "Package");
     var ns = pkg.Name.Namespace;
+    // WixSharp placed INSTALL2027 under ProgramFiles64Folder in the
+    // previous actual installation. Normalize all year directories to
+    // the same verified CommonAppData INSTALLDIR parent before MSI build.
+    var revitRoot = pkg.Descendants().Single(x => x.Name.LocalName=="Directory" && (string)x.Attribute("Id")=="INSTALLDIR");
+    if(!revitRoot.Ancestors().Any(x => (string)x.Attribute("Id")=="CommonAppDataFolder"))
+        throw new System.Exception("Full INSTALLDIR is not under CommonAppDataFolder");
+    foreach(int y in System.Linq.Enumerable.Range(2023,5))
+    {
+        var year = pkg.Descendants().Single(x => x.Name.LocalName=="Directory" && (string)x.Attribute("Id")=="INSTALL"+y);
+        if(year.Parent!=revitRoot)
+        {
+            year.Remove();
+            revitRoot.Add(year);
+        }
+        if((string)year.Attribute("Name")!=y.ToString())
+            throw new System.Exception("Invalid Full Revit year directory: "+y);
+    }
     var upgrade = pkg.Elements().Single(x => x.Name.LocalName == "MajorUpgrade");
     upgrade.SetAttributeValue("AllowSameVersionUpgrades", "yes");
     upgrade.SetAttributeValue("MigrateFeatures", "no");
@@ -93,6 +110,13 @@ $expected=@(Get-ChildItem -LiteralPath $stage -Recurse -File|ForEach-Object {$_.
 $keys=@($actual|ForEach-Object {$_.Name+'|'+(Get-FileHash -LiteralPath $_.FullName).Hash})
 $actualCount=@{};foreach($k in $keys){if(!$actualCount.ContainsKey($k)){$actualCount[$k]=0};$actualCount[$k]++}
 foreach($k in $expected){if(!$actualCount.ContainsKey($k) -or $actualCount[$k] -lt 1){throw "Full MSI missing staged file: $k"};$actualCount[$k]--}
+# Verify both actual manifests live under ProgramData, not just file counts.
+foreach($y in 2023..2027){
+ foreach($n in @('AP.BimTools.addin','zzz.AP.BimTools.CadExport.addin')){
+  $found=@($actual|Where-Object {$_.Name -eq $n -and $_.FullName -match ('[\\/]Autodesk[\\/]Revit[\\/]Addins[\\/]'+$y+'[\\/]'+[regex]::Escape($n)+'$') -and $_.FullName -notmatch '[\\/](PFiles64|ProgramFiles64Folder|Program Files)[\\/]'})
+  if($found.Count -ne 1){throw "Full MSI wrong host manifest location: $y/$n"}
+ }
+}
 if(@($actual|Where-Object {$_.Name -eq 'AP.BimTools.dll'}).Count -ne 5){throw 'Full MSI must retain all 5 AP BIM Tools host modules'}
 if(@($actual|Where-Object {$_.Name -eq 'zzz.AP.BimTools.CadExport.addin'}).Count -ne 5){throw 'Full MSI must contain all 5 CAD manifests'}
 if(@($actual|Where-Object {$_.Name -match '^(RevitAPI(UI)?|acmgd|accoremgd|acdbmgd|AcSmComponents)\.dll$'}).Count){throw 'Unexpected vendor reference packaged'}
