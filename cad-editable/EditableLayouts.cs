@@ -11,6 +11,7 @@ namespace CadSheetExport {
   sealed class NativeView {
    public Viewport Vp;
    public double PaperMmPerModelUnit;
+   public HashSet<ObjectId> Frozen;
   }
   static double PaperMmPerUnit(Layout l){
    // Revit normally writes millimetre paper coordinates. The viewport
@@ -27,7 +28,7 @@ namespace CadSheetExport {
    if(d is RotatedDimension rd)ext.AddPoint(rd.XLine2Point);
    if(d is AlignedDimension ad){ext=new Extents3d(ad.XLine1Point,ad.XLine1Point);ext.AddPoint(ad.XLine2Point);}
    if(d is RadialDimension rad){ext=new Extents3d(rad.Center,rad.Center);ext.AddPoint(rad.ChordPoint);}
-   var candidates=views.Where(v=>IsTop2D(v.Vp)&&IntersectsView(v.Vp,ext)&&!v.Vp.GetFrozenLayers().Contains(d.LayerId)).ToList();
+   var candidates=views.Where(v=>IsTop2D(v.Vp)&&IntersectsView(v.Vp,ext)&&!v.Frozen.Contains(d.LayerId)).ToList();
    if(candidates.Count==0)return 0;
    var scales=candidates.Select(v=>v.PaperMmPerModelUnit).Distinct().OrderBy(x=>x).ToArray();
    if(scales.Length==1)return scales[0];
@@ -76,12 +77,15 @@ namespace CadSheetExport {
    if(e is BlockReference br&&!RetainNativeABBlock(br,tr,say)){
     // Keep invisible/off/frozen source content, but never make a hidden
     // wrapper's children visible by expanding it.
-    if(br.Visible){
+    var parentLayer=(LayerTableRecord)tr.GetObject(br.LayerId,OpenMode.ForRead);
+    bool frozenInView=views.Any(v=>v.Frozen.Contains(br.LayerId));
+    if(br.Visible&&!parentLayer.IsOff&&!parentLayer.IsFrozen&&!frozenInView){
      foreach(var child in ExpandEditBlock(db,tr,ms,br,stats,true))NativeABEntity(db,tr,ms,child,views,stats,say,depth+1);
      return;
     }
+    say("AB RETAIN HIDDEN/FROZEN BLOCK | "+br.Handle+" | layer="+br.Layer);
    }
-   if(e is Dimension d){
+   if(e is Dimension d&&EditVisible(d,tr)){
     double scale=NativeDimScale(d,views,tr,say);
     if(scale>0)NormalizeLayoutDimension(d,tr,scale,stats);
     else say("AB DIM SCALE UNRESOLVED | "+d.Handle+" | kept original");
@@ -106,7 +110,7 @@ namespace CadSheetExport {
       double unit=PaperMmPerUnit(layout);
       foreach(ObjectId id in paper){
        var vp=tr.GetObject(id,OpenMode.ForRead) as Viewport;
-       if(vp!=null&&id!=overall&&vp.Number!=1&&vp.Height>0&&vp.ViewHeight>0)views.Add(new NativeView{Vp=vp,PaperMmPerModelUnit=unit*vp.Height/vp.ViewHeight});
+       if(vp!=null&&id!=overall&&vp.Number!=1&&vp.Height>0&&vp.ViewHeight>0)views.Add(new NativeView{Vp=vp,PaperMmPerModelUnit=unit*vp.Height/vp.ViewHeight,Frozen=new HashSet<ObjectId>(vp.GetFrozenLayers().Cast<ObjectId>())});
       }
       foreach(ObjectId id in EditDrawOrder(ms,tr))NativeABEntity(db,tr,ms,id,views,stats,say,0);
       if(stats.Order.Count>0){

@@ -20,6 +20,7 @@ $b=$s.IndexOf('  static bool IsTop2D(', $a)
 if($a -lt 0 -or $b -le $a){throw 'Layout isolation source anchor missing'}
 $s=$s.Substring(0,$a)+'  static void VerifyModelIsolation(Database db){VerifyNativeLayoutIsolation(db);}'+[Environment]::NewLine+$s.Substring($b)
 $s=One $s 'Normalize(aDwg,layoutTests[0].Layout,DwgVersion.AC1032);' 'Normalize(aDwg,layoutTests[0].Layout,DwgVersion.AC1032);PrepareEditableLayoutFile(aDwg,layoutTests[0].Layout,DwgVersion.AC1032,report);NativeABDimProbe(report);'
+$s=One $s 'if(mode=="B"||mode=="ALL"){CheckPersistedViewportFlagsParser();' 'if(mode=="B"||mode=="ALL"){if(mode=="B")NativeABDimProbe(report);CheckPersistedViewportFlagsParser();'
 # The real B preflight uses the unchanged Merge/Layout lifecycle and now
 # verifies direct entity isolation after reopen instead of wrapper extents.
 [IO.File]::WriteAllText($m,$s,$utf8)
