@@ -91,6 +91,9 @@ namespace CadSheetExport {
   sealed class EditRecord {
    public string Handle,Kind;
    public Extents3d Bounds;
+   public double? DimRaw;
+   public double DimFactor,DimAppearance;
+   public string DimText;
   }
   static Entity EditEntity(Transaction tr,ObjectId id,OpenMode mode){
    return tr.GetObject(id,mode,false,true) as Entity;
@@ -113,10 +116,70 @@ namespace CadSheetExport {
    if(e.LineWeight==LineWeight.ByBlock)e.LineWeight=parent.LineWeight;
    if(e.Transparency.IsByBlock)e.Transparency=parent.Transparency;
   }
+  // Dimension.Measurement is a host-managed current measurement; a newly
+  // transformed/open-for-write entity in a side DB can have a stale value.
+  // Compute independent geometric measurements from definition points.
+  static double? RawDimLength(Dimension d){
+   var rotated=d as RotatedDimension;
+   if(rotated!=null){
+    var direction=new Vector3d(Math.Cos(rotated.Rotation),Math.Sin(rotated.Rotation),0)
+      .TransformBy(Matrix3d.PlaneToWorld(rotated.Normal));
+    return Math.Abs((rotated.XLine2Point-rotated.XLine1Point).DotProduct(direction.GetNormal()));
+   }
+   var aligned=d as AlignedDimension;
+   if(aligned!=null)return aligned.XLine1Point.DistanceTo(aligned.XLine2Point);
+   var radial=d as RadialDimension;
+   if(radial!=null)return radial.Center.DistanceTo(radial.ChordPoint);
+   var diametric=d as DiametricDimension;
+   if(diametric!=null)return diametric.ChordPoint.DistanceTo(diametric.FarChordPoint);
+   var large=d as RadialDimensionLarge;
+   if(large!=null)return large.Center.DistanceTo(large.ChordPoint);
+   var ordinate=d as OrdinateDimension;
+   if(ordinate!=null){
+    double angle=-ordinate.HorizontalRotation+(ordinate.UsingXAxis?0:Math.PI/2);
+    var direction=new Vector3d(Math.Cos(angle),Math.Sin(angle),0)
+      .TransformBy(Matrix3d.PlaneToWorld(ordinate.Normal));
+    return (ordinate.DefiningPoint-ordinate.Origin).DotProduct(direction.GetNormal());
+   }
+   return null;
+  }
+  static bool DimNear(double a,double b){
+   return !double.IsNaN(a)&&!double.IsNaN(b)&&!double.IsInfinity(a)&&!double.IsInfinity(b)&&Math.Abs(a-b)<=Math.Max(1e-6,Math.Max(Math.Abs(a),Math.Abs(b))*1e-7);
+  }
+  static string DimNum(double n){return n.ToString("G17",System.Globalization.CultureInfo.InvariantCulture);}
+  static string DimDiagnostics(Dimension d,double factor,double? before,double? after,double oldLfac){
+   return d.GetType().Name+" | handle="+d.Handle+" | scale="+DimNum(factor)+" | raw before="+(before.HasValue?DimNum(before.Value):"n/a")+" | raw after="+(after.HasValue?DimNum(after.Value):"n/a")+" | old LFAC="+DimNum(oldLfac)+" | new LFAC="+DimNum(d.Dimlfac)+" | DIMSCALE="+DimNum(d.Dimscale);
+  }
+  // A fixed-height text style overrides DIMTXT. Give projected dimensions a
+  // private variable-height copy of that style rather than modify the shared
+  // source style or allow a large fixed height to survive the projection.
+  static void NormalizeFixedDimText(Dimension d,Transaction tr,ref double textHeight){
+   if(d.Dimtxsty.IsNull)return;
+   var style=tr.GetObject(d.Dimtxsty,OpenMode.ForRead) as TextStyleTableRecord;
+   if(style==null||style.TextSize<=0)return;
+   textHeight=style.TextSize;
+   var table=(TextStyleTable)tr.GetObject(d.Database.TextStyleTableId,OpenMode.ForRead);
+   string name="AP_CSE_DIM_TEXT_"+style.Handle.ToString();
+   ObjectId id;
+   if(table.Has(name)){
+    id=table[name];
+    var existing=(TextStyleTableRecord)tr.GetObject(id,OpenMode.ForRead);
+    if(existing.TextSize!=0||!string.Equals(existing.FileName,style.FileName,StringComparison.OrdinalIgnoreCase)){
+     name+="_"+Guid.NewGuid().ToString("N").Substring(0,8);
+     id=ObjectId.Null;
+    }
+   }else id=ObjectId.Null;
+   if(id.IsNull){
+    if(!table.IsWriteEnabled)table.UpgradeOpen();
+    var copy=(TextStyleTableRecord)style.Clone();copy.Name=name;copy.TextSize=0;
+    id=table.Add(copy);tr.AddNewlyCreatedDBObject(copy,true);
+   }
+   d.Dimtxsty=id;
+  }
   static void EditTransform(Entity e,Matrix3d xf,Transaction tr){
    // Preserve editable linear measurement when projecting a scaled viewport.
    var dim=e as Dimension;
-   bool linear=dim is AlignedDimension||dim is RotatedDimension||dim is RadialDimension||dim is DiametricDimension||dim is OrdinateDimension;
+   bool linear=dim is AlignedDimension||dim is RotatedDimension||dim is RadialDimension||dim is DiametricDimension||dim is OrdinateDimension||dim is RadialDimensionLarge||dim is ArcDimension;
    double factor=dim!=null?Vector3d.XAxis.TransformBy(xf).Length:1;
    double oldLfac=linear?dim.Dimlfac:1;
    double oldScale=dim!=null?dim.Dimscale:1;
@@ -126,7 +189,7 @@ namespace CadSheetExport {
    double oldText=scaled?dim.Dimtxt:0,oldArrow=scaled?dim.Dimasz:0;
    double oldExe=scaled?dim.Dimexe:0,oldExo=scaled?dim.Dimexo:0;
    double oldGap=scaled?dim.Dimgap:0,oldDli=scaled?dim.Dimdli:0;
-   double oldMeasurement=linear&&scaled?dim.Measurement:0;
+   double? oldRaw=linear&&scaled?RawDimLength(dim):null;
    string oldOverride=scaled?dim.DimensionText:null;
    bool annotative=scaled&&dim.Annotative==AnnotativeStates.True;
    var br=e as BlockReference;
@@ -151,16 +214,22 @@ namespace CadSheetExport {
     // allowing the final Model CANNOSCALE to enlarge it again.
     if(annotative)dim.Annotative=AnnotativeStates.False;
     double appearance=oldScale>0&&!annotative?oldScale*factor:1.0;
+    NormalizeFixedDimText(dim,tr,ref oldText);
     dim.Dimtxt=oldText;dim.Dimasz=oldArrow;dim.Dimexe=oldExe;
     dim.Dimexo=oldExo;dim.Dimgap=oldGap;dim.Dimdli=oldDli;
     dim.Dimscale=appearance;
-    if(linear)dim.Dimlfac=Math.Abs(oldLfac)/factor;
+    if(linear)dim.Dimlfac=(oldLfac<0?1:oldLfac)/factor;
     if(dim.DimensionText!=oldOverride)dim.DimensionText=oldOverride;
     dim.RecomputeDimensionBlock(true);
     if(Math.Abs(dim.Dimscale-appearance)>Math.Max(1e-9,appearance*1e-8))
      throw new System.Exception("Dimension appearance scale rejected | "+dim.Handle);
-    if(linear&&Math.Abs(Math.Abs(dim.Measurement*dim.Dimlfac)-Math.Abs(oldMeasurement*oldLfac))>Math.Max(1e-5,Math.Abs(oldMeasurement*oldLfac)*1e-6))
-     throw new System.Exception("Dimension measurement changed during projection | "+dim.Handle);
+    if(linear){
+     double effective=oldLfac<0?1:oldLfac;
+     double? newRaw=RawDimLength(dim);
+     if(!DimNear(dim.Dimlfac,effective/factor)||
+        (oldRaw.HasValue&&(!newRaw.HasValue||!DimNear(newRaw.Value,oldRaw.Value*factor)||!DimNear(newRaw.Value*dim.Dimlfac,oldRaw.Value*effective))))
+      throw new System.Exception("Dimension definition/scale mismatch | "+DimDiagnostics(dim,factor,oldRaw,newRaw,oldLfac));
+    }
    }else if(linear&&oldLfac<0){
     dim.Dimlfac=Math.Abs(oldLfac);dim.RecomputeDimensionBlock(true);
    }
@@ -326,7 +395,14 @@ namespace CadSheetExport {
      if(e==null||!expected.TryGetValue(e.Handle.ToString(),out rec)||rec.Kind!=e.GetType().Name)
       throw new System.Exception("Unexpected object in reopened editable Model");
      if(e is BlockReference br)CheckUnclippedBlock(br,tr,new HashSet<ObjectId>(),0);
-     CheckWithinEnvelope(e,rec.Bounds);n++;
+     CheckWithinEnvelope(e,rec.Bounds);
+     var d=e as Dimension;
+     if(d!=null){
+      var raw=RawDimLength(d);
+      if((rec.DimRaw.HasValue&&(!raw.HasValue||!DimNear(raw.Value,rec.DimRaw.Value)))||!DimNear(d.Dimlfac,rec.DimFactor)||!DimNear(d.Dimscale,rec.DimAppearance)||(d.DimensionText??"")!=rec.DimText)
+       throw new System.Exception("Reopened Dimension definition/scale changed | "+DimDiagnostics(d,1,rec.DimRaw,raw,rec.DimFactor));
+     }
+     n++;
     }
     if(n!=expected.Count)throw new System.Exception("Editable output count changed: "+n+" / "+expected.Count);
     say("EDITABLE MODEL REOPEN OK | entities="+n+" | no active generated XCLIP");
@@ -442,7 +518,10 @@ namespace CadSheetExport {
        var e=EditEntity(dt,id,OpenMode.ForWrite);
        if(e==null)throw new System.Exception("Missing editable entity during placement");
        EditTransform(e,shift,dt);CheckWithinEnvelope(e,envelope);
-       string handle=e.Handle.ToString();expected.Add(handle,new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope});
+       string handle=e.Handle.ToString();
+       var record=new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope};
+       var d=e as Dimension;if(d!=null){record.DimRaw=RawDimLength(d);record.DimFactor=d.Dimlfac;record.DimAppearance=d.Dimscale;record.DimText=d.DimensionText??"";}
+       expected.Add(handle,record);
       }
       dt.Commit();
      }});
@@ -494,6 +573,71 @@ namespace CadSheetExport {
    say("PERF editable reopen ms="+verifyClock.ElapsedMilliseconds+" | total ms="+total.ElapsedMilliseconds);
    say("MODEL VERIFIED: "+sheets.Count+" editable sheets");
   }
+  static void PersistedDimProbe(Action<string> say){
+   string path=Path.Combine(Path.GetTempPath(),"AP-dim-probe-"+Guid.NewGuid().ToString("N")+".dwg");
+   var expected=new Dictionary<string,Tuple<double,double,double,double,string>>();
+   try{
+    using(var db=new Database(true,true)){
+     InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+      var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+      var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+      foreach(double f in new[]{0.01,0.02,0.04,0.05,0.1,0.6,1.0}){
+       foreach(double lfac in new[]{1.0,2.0,-2.0}){
+        foreach(bool rotated in new[]{true,false}){
+         Dimension d=rotated?(Dimension)new RotatedDimension(0,new Point3d(0,0,0),new Point3d(1000,400,0),new Point3d(500,600,0),"",db.Dimstyle)
+          :new AlignedDimension(new Point3d(0,0,0),new Point3d(1000,400,0),new Point3d(500,600,0),"",db.Dimstyle);
+         ms.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
+         d.Annotative=AnnotativeStates.False;d.Dimscale=1;d.Dimtxt=250;d.Dimasz=150;d.Dimlfac=lfac;
+         // Negative model DIMLFAC is paper-only. A unit-scale fixture uses a
+         // positive coefficient, because no viewport scale conversion occurs.
+         if(f==1&&lfac<0)d.Dimlfac=1;
+         d.Dimlunit=2;d.Dimdec=0;d.Dimalt=false;d.Dimtol=false;d.Dimlim=false;d.Dimpost="";
+         d.RecomputeDimensionBlock(true);
+         double raw=RawDimLength(d).Value,eff=d.Dimlfac<0?1:d.Dimlfac;
+         string originalText=d.DimensionText??"";
+         EditTransform(d,Matrix3d.Scaling(f,Point3d.Origin),tr);
+         EditTransform(d,Matrix3d.Displacement(new Vector3d(123,456,0)),tr);
+         expected.Add(d.Handle.ToString(),Tuple.Create(raw*f,raw*eff,250*f,150*f,originalText));
+         say("DIM PROBE | "+DimDiagnostics(d,f,raw,RawDimLength(d),lfac)+" | host Measurement="+DimNum(d.Measurement));
+        }
+       }
+      }
+      tr.Commit();
+     }});
+     db.SaveAs(path,DwgVersion.AC1032);
+    }
+    using(var db=Open(path)){
+     InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+      var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+      var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
+      int count=0;
+      foreach(ObjectId id in ms){
+       var d=tr.GetObject(id,OpenMode.ForRead) as Dimension;
+       if(d==null)continue;
+       Tuple<double,double,double,double,string> e;
+       var raw=RawDimLength(d);
+       if(!expected.TryGetValue(d.Handle.ToString(),out e)||!raw.HasValue||!DimNear(raw.Value,e.Item1)||!DimNear(raw.Value*d.Dimlfac,e.Item2)||
+          !DimNear(d.Dimtxt*d.Dimscale,e.Item3)||!DimNear(d.Dimasz*d.Dimscale,e.Item4)||(d.DimensionText??"")!=e.Item5)
+        throw new System.Exception("Persisted Dimension definition/appearance mismatch | "+DimDiagnostics(d,1,null,raw,d.Dimlfac));
+       if(d.DimBlockId.IsNull)throw new System.Exception("Persisted Dimension has no graphics block | "+d.Handle);
+       var graphics=(BlockTableRecord)tr.GetObject(d.DimBlockId,OpenMode.ForRead);
+       var labels=new List<string>();var heights=new List<double>();
+       foreach(ObjectId gid in graphics){
+        var obj=tr.GetObject(gid,OpenMode.ForRead);
+        if(obj is MText mt){labels.Add(mt.Text);heights.Add(mt.TextHeight);}
+        else if(obj is DBText dt){labels.Add(dt.TextString);heights.Add(dt.Height);}
+       }
+       if(labels.Count==0||heights.All(h=>!DimNear(h,e.Item3)))throw new System.Exception("Persisted Dimension glyph height mismatch | "+d.Handle+" | expected="+DimNum(e.Item3)+" | actual="+string.Join(",",heights.Select(DimNum)));
+       string wanted=Math.Round(e.Item2,0,MidpointRounding.AwayFromZero).ToString("F0",System.Globalization.CultureInfo.InvariantCulture);
+       if(!labels.Any(t=>t.Trim().Replace(" ","")==wanted))throw new System.Exception("Persisted Dimension glyph value mismatch | "+d.Handle+" | expected="+wanted+" | actual="+string.Join(" / ",labels));
+       count++;
+      }
+      if(count!=expected.Count)throw new System.Exception("Persisted Dimension count mismatch "+count+" / "+expected.Count);
+      say("PASS: persisted Dimension definition, LFAC, DIMSCALE, text/arrow size and override | count="+count);
+     }});
+    }
+   }finally{try{if(File.Exists(path))File.Delete(path);var bak=Path.ChangeExtension(path,".bak");if(File.Exists(bak))File.Delete(bak);}catch(IOException){}catch(UnauthorizedAccessException){}}
+  }
   static void EditableGeometryProbe(Database db,Action<string> say){
    InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
@@ -541,15 +685,16 @@ namespace CadSheetExport {
      d.Annotative=AnnotativeStates.False;
      d.Dimscale=1;d.Dimtxt=250;d.Dimasz=150;d.Dimlfac=1;d.RecomputeDimensionBlock(true);
      EditTransform(d,Matrix3d.Scaling(scale,Point3d.Origin),tr);
-     if(Math.Abs(d.Measurement*d.Dimlfac-1000)>1e-5||Math.Abs(d.Dimtxt*d.Dimscale-250*scale)>1e-6||Math.Abs(d.Dimasz*d.Dimscale-150*scale)>1e-6)
-      throw new System.Exception("Dimension value/appearance fixture failed: "+scale);
+     if(!DimNear(RawDimLength(d).Value*d.Dimlfac,1000)||Math.Abs(d.Dimtxt*d.Dimscale-250*scale)>1e-6||Math.Abs(d.Dimasz*d.Dimscale-150*scale)>1e-6)
+      throw new System.Exception("Dimension value/appearance fixture failed: "+DimDiagnostics(d,scale,1000,RawDimLength(d),1));
      EditTransform(d,Matrix3d.Displacement(new Vector3d(100,100,0)),tr);
-     if(Math.Abs(d.Measurement*d.Dimlfac-1000)>1e-5||Math.Abs(d.Dimtxt*d.Dimscale-250*scale)>1e-6)
-      throw new System.Exception("Dimension placement fixture failed: "+scale);
+     if(!DimNear(RawDimLength(d).Value*d.Dimlfac,1000)||Math.Abs(d.Dimtxt*d.Dimscale-250*scale)>1e-6)
+      throw new System.Exception("Dimension placement fixture failed: "+DimDiagnostics(d,scale,1000,RawDimLength(d),1));
     }
     tr.Abort(); // fixture never changes project drawings
    }});
    say("PASS: physical line trim, native crossing MText, uniform grid and dimension appearance/value fixtures");
+   PersistedDimProbe(say);
   }
  }
 }
