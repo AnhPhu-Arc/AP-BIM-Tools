@@ -1,4 +1,4 @@
-# Stage a complete multi-host 2.7.13 candidate. No live-host test is claimed.
+# Stage a complete multi-host 2.7.14 candidate. No live-host test is claimed.
 $ErrorActionPreference='Stop'
 $root=(Get-Location).Path
 $work=Join-Path $env:RUNNER_TEMP 'ap268-build'
@@ -18,7 +18,7 @@ function Copy-Optional($src,$dest,$names){
 $utf8=New-Object System.Text.UTF8Encoding($true,$true)
 $cmd=Need (Join-Path $module 'Revit\Command.cs')
 $s=[IO.File]::ReadAllText($cmd,$utf8)
-$s=$s.Replace('V2.6.8 | CAD EXPORT | REVIT 2024 | BETA','V2.7.13 | CAD EXPORT | REVIT '+ '"+doc.Application.VersionNumber+"' +' | RC')
+$s=$s.Replace('V2.6.8 | CAD EXPORT | REVIT 2024 | BETA','V2.7.14 | CAD EXPORT | REVIT '+ '"+doc.Application.VersionNumber+"' +' | RC')
 $anchor='string loader=Path.Combine(appRoot,"AP.CSE.Headless.bundle","Contents","CadSheetExport.HeadlessLoader.dll");'
 if(([regex]::Matches($s,[regex]::Escape($anchor))).Count -ne 1){throw 'Headless path anchor changed'}
 # 2026 has two runtime generations. Select the isolated .NET 10 bundle only
@@ -60,10 +60,10 @@ $series=@('24.0','24.1','24.2','24.3','25.0','25.1','26.0')
 function Make-Package($template,$dest,$year,$release,$headless){
  [xml]$xml=Get-Content -LiteralPath (Join-Path $template 'PackageContents.xml') -Raw
  $pkg=$xml.DocumentElement
- $pkg.SetAttribute('AppVersion','2.7.13')
+ $pkg.SetAttribute('AppVersion','2.7.14')
  $pkg.SetAttribute('ProductCode','{'+[guid]::NewGuid().ToString().ToUpperInvariant()+'}')
  $pkg.SetAttribute('Name',$(if($headless){"AP CAD Headless $year"}else{"AP CAD Export $year"}))
- $pkg.SetAttribute('Description','AP CAD Export 2.7.13 runtime candidate')
+ $pkg.SetAttribute('Description','AP CAD Export 2.7.14 runtime candidate')
  foreach($n in $xml.SelectNodes('//RuntimeRequirements')){
   $n.SetAttribute('SeriesMin',"R$release");$n.SetAttribute('SeriesMax',"R$release")
  }

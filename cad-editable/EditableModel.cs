@@ -92,7 +92,8 @@ namespace CadSheetExport {
    public string Handle,Kind;
    public Extents3d Bounds;
    public double? DimRaw;
-   public double DimFactor,DimAppearance,DimTick,DimArrow,DimGap;
+   public double DimFactor,DimAppearance,DimTick,DimArrow,DimGap,DimExt,DimOffset,DimLineExt;
+   public string DimArrowSignature;
    public string DimText;
    public int SheetIndex,DrawRank;
   }
@@ -192,7 +193,7 @@ namespace CadSheetExport {
    // controls graphical sizes, Dimlfac controls measured linear values.
    double oldText=scaled?dim.Dimtxt:0,oldArrow=scaled?dim.Dimasz:0;
    double oldExe=scaled?dim.Dimexe:0,oldExo=scaled?dim.Dimexo:0;
-   double oldGap=scaled?dim.Dimgap:0,oldDli=scaled?dim.Dimdli:0,oldTick=scaled?dim.Dimtsz:0;
+   double oldGap=scaled?dim.Dimgap:0,oldDli=scaled?dim.Dimdli:0,oldTick=scaled?dim.Dimtsz:0,oldDle=scaled?dim.Dimdle:0;
    double? oldRaw=linear&&scaled?RawDimLength(dim):null;
    string oldOverride=scaled?dim.DimensionText:null;
    bool annotative=scaled&&dim.Annotative==AnnotativeStates.True;
@@ -220,7 +221,7 @@ namespace CadSheetExport {
     double appearance=oldScale>0&&!annotative?oldScale*factor:1.0;
     NormalizeFixedDimText(dim,tr,ref oldText);
     dim.Dimtxt=oldText;dim.Dimasz=oldArrow;dim.Dimexe=oldExe;
-    dim.Dimexo=oldExo;dim.Dimgap=oldGap;dim.Dimdli=oldDli;dim.Dimtsz=oldTick;
+    dim.Dimexo=oldExo;dim.Dimgap=oldGap;dim.Dimdli=oldDli;dim.Dimtsz=oldTick;dim.Dimdle=oldDle;
     dim.Dimscale=appearance;
     if(linear)dim.Dimlfac=(oldLfac<0?1:oldLfac)/factor;
     if(dim.DimensionText!=oldOverride)dim.DimensionText=oldOverride;
@@ -384,6 +385,102 @@ namespace CadSheetExport {
    d.Dimasz=PaperDimAccessory(arrow,factor,height,0.25,1.5,0.75,false,true);
    d.Dimgap=PaperDimAccessory(gap,factor,height,0.1,0.5,0.25,true,true);
   }
+  const string BoldTickName="AP_CSE_REVIT_BOLD_TICK_V1";
+  const double BoldTickWidthRatio=0.24;
+  static string DimArrowName(ObjectId id,Transaction tr){
+   if(id.IsNull)return "";
+   var b=tr.GetObject(id,OpenMode.ForRead) as BlockTableRecord;
+   return b==null?"":b.Name;
+  }
+  static bool IsBoldTickDefinition(BlockTableRecord b,Transaction tr){
+   var ids=b.Cast<ObjectId>().ToArray();
+   if(ids.Length!=1)return false;
+   var p=tr.GetObject(ids[0],OpenMode.ForRead) as Polyline;
+   if(p==null||p.Closed||p.NumberOfVertices!=2)return false;
+   const double a=0.3535533905932738;
+   return p.GetPoint2dAt(0).GetDistanceTo(new Point2d(-a,-a))<1e-8&&
+    p.GetPoint2dAt(1).GetDistanceTo(new Point2d(a,a))<1e-8&&
+    DimNear(p.GetStartWidthAt(0),BoldTickWidthRatio)&&DimNear(p.GetEndWidthAt(0),BoldTickWidthRatio);
+  }
+  static ObjectId EnsureBoldTick(Database db,Transaction tr){
+   var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+   string name=BoldTickName;int suffix=0;
+   while(bt.Has(name)){
+    var b=(BlockTableRecord)tr.GetObject(bt[name],OpenMode.ForRead);
+    if(IsBoldTickDefinition(b,tr))return b.ObjectId;
+    name=BoldTickName+"_"+(++suffix);
+   }
+   if(!bt.IsWriteEnabled)bt.UpgradeOpen();
+   var def=new BlockTableRecord{Name=name,Origin=Point3d.Origin};
+   var id=bt.Add(def);tr.AddNewlyCreatedDBObject(def,true);
+   // A true-width polyline, not display lineweight. Its unit length is
+   // centred on the dimension endpoint and scaled by native DIMASZ.
+   const double a=0.3535533905932738;
+   var stroke=new Polyline(2);
+   stroke.SetDatabaseDefaults(db);
+   stroke.Layer="0";stroke.ColorIndex=0;
+   stroke.LineWeight=LineWeight.LineWeight000;
+   stroke.AddVertexAt(0,new Point2d(-a,-a),0,BoldTickWidthRatio,BoldTickWidthRatio);
+   stroke.AddVertexAt(1,new Point2d(a,a),0,0,0);
+   def.AppendEntity(stroke);tr.AddNewlyCreatedDBObject(stroke,true);
+   return id;
+  }
+  static bool IsTickArrow(ObjectId id,Transaction tr){
+   if(id.IsNull)return false;
+   var b=tr.GetObject(id,OpenMode.ForRead) as BlockTableRecord;
+   if(b==null)return false;
+   var n=b.Name;
+   if(n.IndexOf("tick",StringComparison.OrdinalIgnoreCase)>=0||n.IndexOf("oblique",StringComparison.OrdinalIgnoreCase)>=0)return true;
+   // Revit can export a custom unnamed diagonal-line symbol. Recognize
+   // only a single straight oblique stroke, not a multi-entity arrow.
+   var ids=b.Cast<ObjectId>().ToArray();
+   if(ids.Length!=1)return false;
+   var e=tr.GetObject(ids[0],OpenMode.ForRead);
+   Vector2d v;
+   if(e is Line l)v=new Vector2d(l.EndPoint.X-l.StartPoint.X,l.EndPoint.Y-l.StartPoint.Y);
+   else if(e is Polyline p&&!p.Closed&&p.NumberOfVertices==2&&Math.Abs(p.GetBulgeAt(0))<1e-9)v=p.GetPoint2dAt(1)-p.GetPoint2dAt(0);
+   else return false;
+   return Math.Abs(v.X)>1e-9&&Math.Abs(v.Y/v.X)>=0.6&&Math.Abs(v.Y/v.X)<=1.67;
+  }
+  static string ArrowSignature(Dimension d,Transaction tr){
+   if(!(d is RotatedDimension||d is AlignedDimension))return "";
+   using(var data=d.GetDimstyleData()){
+    return data.Dimsah?"S|"+DimArrowName(data.Dimblk1,tr)+"|"+DimArrowName(data.Dimblk2,tr):"C|"+DimArrowName(data.Dimblk,tr);
+   }
+  }
+  static void ApplyBoldTick(Dimension d,Transaction tr,double height){
+   // Only linear dimensions already using ticks are converted. Preserve
+   // radius/diameter/angular and intentionally different arrowheads.
+   if(!(d is RotatedDimension||d is AlignedDimension))return;
+   using(var data=d.GetDimstyleData()){
+    bool nativeTick=d.Dimtsz>0;
+    bool first=nativeTick||IsTickArrow(data.Dimsah?data.Dimblk1:data.Dimblk,tr);
+    bool second=nativeTick||IsTickArrow(data.Dimsah?data.Dimblk2:data.Dimblk,tr);
+    if(!first&&!second)return;
+    var bold=EnsureBoldTick(d.Database,tr);
+    double size=nativeTick?d.Dimtsz:d.Dimasz;
+    if(size<=0)size=height*0.5;
+    double oldLfac=d.Dimlfac,oldGap=d.Dimgap;
+    data.Dimtsz=0;data.Dimasz=size;
+    if(first&&second){
+     data.Dimsah=false;data.Dimblk=bold;
+    }else{
+     var b1=data.Dimsah?data.Dimblk1:data.Dimblk;
+     var b2=data.Dimsah?data.Dimblk2:data.Dimblk;
+     data.Dimsah=true;data.Dimblk1=first?bold:b1;data.Dimblk2=second?bold:b2;
+    }
+    d.SetDimstyleData(data);
+    d.Dimtsz=0;d.Dimasz=size;d.Dimlfac=oldLfac;d.Dimgap=oldGap;
+   }
+  }
+  static void NormalizeWitnessLines(Dimension d,double exe,double exo,double dle,double factor,double height){
+   // DIMEXE: projection past dimension line; DIMEXO: offset at measured
+   // point; DIMDLE: extension of dimension line, if supported by arrow type.
+   // Keep reasonable projected source values including intentional zeros.
+   d.Dimexe=PaperDimAccessory(exe,factor,height,0.15,0.6,0.4,false,true);
+   d.Dimexo=PaperDimAccessory(exo,factor,height,0.15,0.6,0.4,false,true);
+   d.Dimdle=PaperDimAccessory(dle,factor,height,0.15,0.75,0.4,false,true);
+  }
   static void NormalizePaperDimension(Dimension d,Transaction tr,EditStats stats){
    // Capture the measurement and the complete original override text before
    // modifying style data. Never use a new numeric override to fake a value.
@@ -393,7 +490,7 @@ namespace CadSheetExport {
    bool annotative=d.Annotative==AnnotativeStates.True;
    double overall=d.Dimscale;
    if(annotative||overall<=0||double.IsNaN(overall)||double.IsInfinity(overall))overall=1;
-   double ht=d.Dimtxt,asz=d.Dimasz,exe=d.Dimexe,exo=d.Dimexo,gap=d.Dimgap,dli=d.Dimdli,cen=d.Dimcen,tick=d.Dimtsz;
+   double ht=d.Dimtxt,asz=d.Dimasz,exe=d.Dimexe,exo=d.Dimexo,gap=d.Dimgap,dli=d.Dimdli,cen=d.Dimcen,tick=d.Dimtsz,dle=d.Dimdle;
    NormalizeFixedDimText(d,tr,ref ht);
    double nominal=ht*overall;
    // A source dim that was already projected correctly needs no arbitrary
@@ -407,8 +504,8 @@ namespace CadSheetExport {
    d.Dimscale=1;
    d.Dimtxt=wanted;
    NormalizePaperDimAccessories(d,tick,asz,gap,graphicFactor,wanted);
-   d.Dimexe=PaperLength(exe,graphicFactor,1.5,15);
-   d.Dimexo=PaperLength(exo,graphicFactor,1,15);
+   NormalizeWitnessLines(d,exe,exo,dle,graphicFactor,wanted);
+   ApplyBoldTick(d,tr,wanted);
    d.Dimdli=PaperLength(dli,graphicFactor,7.5,30);
    d.Dimcen=PaperLength(cen,graphicFactor,0,15);
    d.Dimlfac=lfac;
@@ -424,6 +521,8 @@ namespace CadSheetExport {
     d.ResetTextDefinedSize();
     d.Dimtxt=DefaultPaperDimHeight;
     NormalizePaperDimAccessories(d,tick,asz,gap,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
+    NormalizeWitnessLines(d,exe,exo,dle,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
+    ApplyBoldTick(d,tr,DefaultPaperDimHeight);
     d.Dimscale=1;d.Dimlfac=lfac;
     d.RecomputeDimensionBlock(true);
     glyph=DimGlyphHeight(d,tr);
@@ -583,7 +682,7 @@ namespace CadSheetExport {
      if(d!=null){
       VerifyPaperDimension(d,tr);
       var raw=RawDimLength(d);
-      if((rec.DimRaw.HasValue&&(!raw.HasValue||!DimNear(raw.Value,rec.DimRaw.Value)))||!DimNear(d.Dimlfac,rec.DimFactor)||!DimNear(d.Dimscale,rec.DimAppearance)||!DimNear(d.Dimtsz,rec.DimTick)||!DimNear(d.Dimasz,rec.DimArrow)||!DimNear(d.Dimgap,rec.DimGap)||(d.DimensionText??"")!=rec.DimText)
+      if((rec.DimRaw.HasValue&&(!raw.HasValue||!DimNear(raw.Value,rec.DimRaw.Value)))||!DimNear(d.Dimlfac,rec.DimFactor)||!DimNear(d.Dimscale,rec.DimAppearance)||!DimNear(d.Dimtsz,rec.DimTick)||!DimNear(d.Dimasz,rec.DimArrow)||!DimNear(d.Dimgap,rec.DimGap)||!DimNear(d.Dimexe,rec.DimExt)||!DimNear(d.Dimexo,rec.DimOffset)||!DimNear(d.Dimdle,rec.DimLineExt)||ArrowSignature(d,tr)!=rec.DimArrowSignature||(d.DimensionText??"")!=rec.DimText)
        throw new System.Exception("Reopened Dimension definition/scale changed | "+DimDiagnostics(d,1,rec.DimRaw,raw,rec.DimFactor));
      }
      n++;
@@ -732,7 +831,7 @@ namespace CadSheetExport {
        EditTransform(e,shift,dt);CheckWithinEnvelope(e,envelope);
        string handle=e.Handle.ToString();
        var record=new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope,SheetIndex=i,DrawRank=drawRank++};
-       var d=e as Dimension;if(d!=null){record.DimRaw=RawDimLength(d);record.DimFactor=d.Dimlfac;record.DimAppearance=d.Dimscale;record.DimTick=d.Dimtsz;record.DimArrow=d.Dimasz;record.DimGap=d.Dimgap;record.DimText=d.DimensionText??"";}
+       var d=e as Dimension;if(d!=null){record.DimRaw=RawDimLength(d);record.DimFactor=d.Dimlfac;record.DimAppearance=d.Dimscale;record.DimTick=d.Dimtsz;record.DimArrow=d.Dimasz;record.DimGap=d.Dimgap;record.DimExt=d.Dimexe;record.DimOffset=d.Dimexo;record.DimLineExt=d.Dimdle;record.DimArrowSignature=ArrowSignature(d,dt);record.DimText=d.DimensionText??"";}
        expected.Add(handle,record);
       }
       dt.Commit();
@@ -910,11 +1009,12 @@ namespace CadSheetExport {
      foreach(double gap in new[]{62.5,-62.5,2500.0,-2500.0,0.0}){
       var d=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(1000,0,0),new Point3d(500,300,0),"",db.Dimstyle);
       ms.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
-      d.Annotative=AnnotativeStates.False;d.Dimscale=1;d.Dimtxt=250;d.Dimasz=187.5;d.Dimtsz=tick;d.Dimgap=gap;d.Dimlfac=1;d.RecomputeDimensionBlock(true);
+      d.Annotative=AnnotativeStates.False;d.Dimscale=1;d.Dimtxt=250;d.Dimasz=187.5;d.Dimtsz=tick;d.Dimgap=gap;d.Dimexe=2500;d.Dimexo=100;d.Dimdle=2500;d.Dimlfac=1;d.RecomputeDimensionBlock(true);
       EditTransform(d,Matrix3d.Scaling(0.01,Point3d.Origin),tr);
       NormalizePaperDimension(d,tr,stats);
-      double wantTick=tick==0?0:1.25,wantGap=gap==0?0:Math.Sign(gap)*0.625;
-      if(!DimNear(d.Dimtsz,wantTick)||!DimNear(d.Dimgap,wantGap)||!DimNear(d.Dimasz,1.875)||!DimNear(RawDimLength(d).Value*d.Dimlfac,1000))
+      double wantArrow=tick==0?1.875:1.25,wantGap=gap==0?0:Math.Sign(gap)*0.625;
+      if(!DimNear(d.Dimtsz,0)||!DimNear(d.Dimgap,wantGap)||!DimNear(d.Dimasz,wantArrow)||!DimNear(d.Dimexe,1)||!DimNear(d.Dimexo,1)||!DimNear(d.Dimdle,1)||!DimNear(RawDimLength(d).Value*d.Dimlfac,1000)||
+         (tick!=0&&!ArrowSignature(d,tr).Contains(BoldTickName)))
        throw new System.Exception("Paper tick/gap fixture failed | tick="+DimNum(d.Dimtsz)+" | gap="+DimNum(d.Dimgap));
      }
     }
@@ -923,7 +1023,7 @@ namespace CadSheetExport {
    say("PASS: physical line trim, native crossing MText, uniform grid and dimension appearance/value fixtures");
    PersistedDimProbe(say);
    RelativeOrderProbe(say);
-   say("PASS: paper tick/arrow size and signed text gap fixtures");
+   say("PASS: paper bold tick geometry, witness line sizes, arrow size and signed text gap fixtures");
   }
  }
 }
