@@ -92,7 +92,7 @@ namespace CadSheetExport {
    public string Handle,Kind;
    public Extents3d Bounds;
    public double? DimRaw;
-   public double DimFactor,DimAppearance;
+   public double DimFactor,DimAppearance,DimTick,DimArrow,DimGap;
    public string DimText;
    public int SheetIndex,DrawRank;
   }
@@ -192,7 +192,7 @@ namespace CadSheetExport {
    // controls graphical sizes, Dimlfac controls measured linear values.
    double oldText=scaled?dim.Dimtxt:0,oldArrow=scaled?dim.Dimasz:0;
    double oldExe=scaled?dim.Dimexe:0,oldExo=scaled?dim.Dimexo:0;
-   double oldGap=scaled?dim.Dimgap:0,oldDli=scaled?dim.Dimdli:0;
+   double oldGap=scaled?dim.Dimgap:0,oldDli=scaled?dim.Dimdli:0,oldTick=scaled?dim.Dimtsz:0;
    double? oldRaw=linear&&scaled?RawDimLength(dim):null;
    string oldOverride=scaled?dim.DimensionText:null;
    bool annotative=scaled&&dim.Annotative==AnnotativeStates.True;
@@ -220,7 +220,7 @@ namespace CadSheetExport {
     double appearance=oldScale>0&&!annotative?oldScale*factor:1.0;
     NormalizeFixedDimText(dim,tr,ref oldText);
     dim.Dimtxt=oldText;dim.Dimasz=oldArrow;dim.Dimexe=oldExe;
-    dim.Dimexo=oldExo;dim.Dimgap=oldGap;dim.Dimdli=oldDli;
+    dim.Dimexo=oldExo;dim.Dimgap=oldGap;dim.Dimdli=oldDli;dim.Dimtsz=oldTick;
     dim.Dimscale=appearance;
     if(linear)dim.Dimlfac=(oldLfac<0?1:oldLfac)/factor;
     if(dim.DimensionText!=oldOverride)dim.DimensionText=oldOverride;
@@ -369,6 +369,21 @@ namespace CadSheetExport {
    if(double.IsNaN(v)||double.IsInfinity(v)||Math.Abs(v)>max)return fallback;
    return v;
   }
+  // Paper-size rules, not global style changes. Preserve valid source sizes,
+  // zero tick size (arrowhead mode), and the negative DIMGAP text-frame flag.
+  static double PaperDimAccessory(double source,double factor,double height,double minRatio,double maxRatio,double defaultRatio,bool signed,bool keepZero){
+   if(source==0&&keepZero)return 0;
+   double v=Math.Abs(source*factor);
+   if(double.IsNaN(v)||double.IsInfinity(v)||v<height*minRatio||v>height*maxRatio)v=height*defaultRatio;
+   return signed&&source<0?-v:v;
+  }
+  static void NormalizePaperDimAccessories(Dimension d,double tick,double arrow,double gap,double factor,double height){
+   d.Dimtsz=PaperDimAccessory(tick,factor,height,0.25,1.0,0.5,false,true);
+   // Architectural tick / oblique / dot arrow blocks also use DIMASZ
+   // when DIMTSZ is zero. Keep their existing block type and scale it.
+   d.Dimasz=PaperDimAccessory(arrow,factor,height,0.25,1.5,0.75,false,true);
+   d.Dimgap=PaperDimAccessory(gap,factor,height,0.1,0.5,0.25,true,true);
+  }
   static void NormalizePaperDimension(Dimension d,Transaction tr,EditStats stats){
    // Capture the measurement and the complete original override text before
    // modifying style data. Never use a new numeric override to fake a value.
@@ -378,7 +393,7 @@ namespace CadSheetExport {
    bool annotative=d.Annotative==AnnotativeStates.True;
    double overall=d.Dimscale;
    if(annotative||overall<=0||double.IsNaN(overall)||double.IsInfinity(overall))overall=1;
-   double ht=d.Dimtxt,asz=d.Dimasz,exe=d.Dimexe,exo=d.Dimexo,gap=d.Dimgap,dli=d.Dimdli,cen=d.Dimcen;
+   double ht=d.Dimtxt,asz=d.Dimasz,exe=d.Dimexe,exo=d.Dimexo,gap=d.Dimgap,dli=d.Dimdli,cen=d.Dimcen,tick=d.Dimtsz;
    NormalizeFixedDimText(d,tr,ref ht);
    double nominal=ht*overall;
    // A source dim that was already projected correctly needs no arbitrary
@@ -391,10 +406,9 @@ namespace CadSheetExport {
    d.Annotative=AnnotativeStates.False;
    d.Dimscale=1;
    d.Dimtxt=wanted;
-   d.Dimasz=Math.Abs(PaperLength(asz,graphicFactor,wanted,12));
+   NormalizePaperDimAccessories(d,tick,asz,gap,graphicFactor,wanted);
    d.Dimexe=PaperLength(exe,graphicFactor,1.5,15);
    d.Dimexo=PaperLength(exo,graphicFactor,1,15);
-   d.Dimgap=PaperLength(gap,graphicFactor,0.625,12);
    d.Dimdli=PaperLength(dli,graphicFactor,7.5,30);
    d.Dimcen=PaperLength(cen,graphicFactor,0,15);
    d.Dimlfac=lfac;
@@ -409,6 +423,7 @@ namespace CadSheetExport {
     if(corrected!=original)d.DimensionText=corrected;
     d.ResetTextDefinedSize();
     d.Dimtxt=DefaultPaperDimHeight;
+    NormalizePaperDimAccessories(d,tick,asz,gap,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
     d.Dimscale=1;d.Dimlfac=lfac;
     d.RecomputeDimensionBlock(true);
     glyph=DimGlyphHeight(d,tr);
@@ -568,7 +583,7 @@ namespace CadSheetExport {
      if(d!=null){
       VerifyPaperDimension(d,tr);
       var raw=RawDimLength(d);
-      if((rec.DimRaw.HasValue&&(!raw.HasValue||!DimNear(raw.Value,rec.DimRaw.Value)))||!DimNear(d.Dimlfac,rec.DimFactor)||!DimNear(d.Dimscale,rec.DimAppearance)||(d.DimensionText??"")!=rec.DimText)
+      if((rec.DimRaw.HasValue&&(!raw.HasValue||!DimNear(raw.Value,rec.DimRaw.Value)))||!DimNear(d.Dimlfac,rec.DimFactor)||!DimNear(d.Dimscale,rec.DimAppearance)||!DimNear(d.Dimtsz,rec.DimTick)||!DimNear(d.Dimasz,rec.DimArrow)||!DimNear(d.Dimgap,rec.DimGap)||(d.DimensionText??"")!=rec.DimText)
        throw new System.Exception("Reopened Dimension definition/scale changed | "+DimDiagnostics(d,1,rec.DimRaw,raw,rec.DimFactor));
      }
      n++;
@@ -717,7 +732,7 @@ namespace CadSheetExport {
        EditTransform(e,shift,dt);CheckWithinEnvelope(e,envelope);
        string handle=e.Handle.ToString();
        var record=new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope,SheetIndex=i,DrawRank=drawRank++};
-       var d=e as Dimension;if(d!=null){record.DimRaw=RawDimLength(d);record.DimFactor=d.Dimlfac;record.DimAppearance=d.Dimscale;record.DimText=d.DimensionText??"";}
+       var d=e as Dimension;if(d!=null){record.DimRaw=RawDimLength(d);record.DimFactor=d.Dimlfac;record.DimAppearance=d.Dimscale;record.DimTick=d.Dimtsz;record.DimArrow=d.Dimasz;record.DimGap=d.Dimgap;record.DimText=d.DimensionText??"";}
        expected.Add(handle,record);
       }
       dt.Commit();
@@ -889,11 +904,26 @@ namespace CadSheetExport {
      double wanted=PaperDimHeightOK(height)?height:DefaultPaperDimHeight;
      if(!DimNear(d.Dimtxt,wanted)||!DimNear(RawDimLength(d).Value*d.Dimlfac,1000))throw new System.Exception("Native paper DIM normalization fixture failed | "+height);
     }
+    // Tick size and text gap are in paper units, including negative DIMGAP
+    // (boxed text). Test both actual tick mode and arrow-block mode.
+    foreach(double tick in new[]{0.0,125.0,2500.0}){
+     foreach(double gap in new[]{62.5,-62.5,2500.0,-2500.0,0.0}){
+      var d=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(1000,0,0),new Point3d(500,300,0),"",db.Dimstyle);
+      ms.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
+      d.Annotative=AnnotativeStates.False;d.Dimscale=1;d.Dimtxt=250;d.Dimasz=187.5;d.Dimtsz=tick;d.Dimgap=gap;d.Dimlfac=1;d.RecomputeDimensionBlock(true);
+      EditTransform(d,Matrix3d.Scaling(0.01,Point3d.Origin),tr);
+      NormalizePaperDimension(d,tr,stats);
+      double wantTick=tick==0?0:1.25,wantGap=gap==0?0:Math.Sign(gap)*0.625;
+      if(!DimNear(d.Dimtsz,wantTick)||!DimNear(d.Dimgap,wantGap)||!DimNear(d.Dimasz,1.875)||!DimNear(RawDimLength(d).Value*d.Dimlfac,1000))
+       throw new System.Exception("Paper tick/gap fixture failed | tick="+DimNum(d.Dimtsz)+" | gap="+DimNum(d.Dimgap));
+     }
+    }
     tr.Abort(); // fixture never changes project drawings
    }});
    say("PASS: physical line trim, native crossing MText, uniform grid and dimension appearance/value fixtures");
    PersistedDimProbe(say);
    RelativeOrderProbe(say);
+   say("PASS: paper tick/arrow size and signed text gap fixtures");
   }
  }
 }
