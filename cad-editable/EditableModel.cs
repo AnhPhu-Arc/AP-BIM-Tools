@@ -154,8 +154,9 @@ namespace CadSheetExport {
   // private variable-height copy of that style rather than modify the shared
   // source style or allow a large fixed height to survive the projection.
   static void NormalizeFixedDimText(Dimension d,Transaction tr,ref double textHeight){
-   if(d.Dimtxsty.IsNull)return;
-   var style=tr.GetObject(d.Dimtxsty,OpenMode.ForRead) as TextStyleTableRecord;
+   using(var data=d.GetDimstyleData()){
+   if(data.Dimtxsty.IsNull)return;
+   var style=tr.GetObject(data.Dimtxsty,OpenMode.ForRead) as TextStyleTableRecord;
    if(style==null||style.TextSize<=0)return;
    textHeight=style.TextSize;
    var table=(TextStyleTable)tr.GetObject(d.Database.TextStyleTableId,OpenMode.ForRead);
@@ -174,7 +175,9 @@ namespace CadSheetExport {
     var copy=(TextStyleTableRecord)style.Clone();copy.Name=name;copy.TextSize=0;
     id=table.Add(copy);tr.AddNewlyCreatedDBObject(copy,true);
    }
-   d.Dimtxsty=id;
+   data.Dimtxsty=id;
+   d.SetDimstyleData(data);
+   }
   }
   static void EditTransform(Entity e,Matrix3d xf,Transaction tr){
    // Preserve editable linear measurement when projecting a scaled viewport.
