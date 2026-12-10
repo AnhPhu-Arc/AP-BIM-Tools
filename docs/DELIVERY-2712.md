@@ -1,0 +1,2 @@
+# Delivery V2.7.12
+User requested combined download again on 2026-12-10. Publish two separate MSI files in one ZIP, plus standalone-only artifact. Full uses same staged CAD binary payload as standalone. No engine changes from successful Build #112, no changes to other AP modules. Existing shared MSI upgrade family remains: choose one edition, not simultaneous install. Full is the existing unified toolset, not an integration of unfinished standalone research modules. Verify both payloads in CI before delivering combined artifact.
