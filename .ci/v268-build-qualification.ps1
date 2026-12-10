@@ -53,6 +53,7 @@ $t=$t.Replace($old,$new)
 & (Join-Path $root '.ci\v275-editable-model.ps1') -CadExportRoot $module
 & (Join-Path $root '.ci\v276-native-boundary.ps1') -CadExportRoot $module
 & (Join-Path $root '.ci\v2711-paper-dim-grid.ps1') -CadExportRoot $module
+& (Join-Path $root '.ci\v2715-editable-ab.ps1') -CadExportRoot $module
 
 # The AP builds populate the official Revit reference packages used by Nice3point.
 $nuget=if($env:NUGET_PACKAGES){$env:NUGET_PACKAGES}else{Join-Path $env:USERPROFILE '.nuget\packages'}

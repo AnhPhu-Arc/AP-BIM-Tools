@@ -280,7 +280,7 @@ namespace CadSheetExport {
    }
    if(im.ReactorId.IsNull)throw new System.Exception("Editable raster reactor missing: "+im.Handle);
   }
-  static List<ObjectId> ExpandEditBlock(Database db,Transaction tr,BlockTableRecord model,BlockReference br,EditStats stats){
+  static List<ObjectId> ExpandEditBlock(Database db,Transaction tr,BlockTableRecord model,BlockReference br,EditStats stats,bool nativeLayout=false){
    var definition=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
    if(definition.IsFromExternalReference||definition.IsFromOverlayReference)throw new System.Exception("Cannot expand unbound Xref "+definition.Name);
    var source=EditDrawOrder(definition,tr);
@@ -293,7 +293,11 @@ namespace CadSheetExport {
      ObjectId newid;if(!mapped.TryGetValue(id,out newid))throw new System.Exception("Block content clone failed: "+definition.Name);
      var e=EditEntity(tr,newid,OpenMode.ForWrite);
      if(e==null||!e.OwnerId.Equals(model.ObjectId))throw new System.Exception("Invalid editable block child");
-     InheritBlockStyle(e,br);EditTransform(e,br.BlockTransform,tr);RepairEditableRaster(e,tr);output.Add(newid);
+     InheritBlockStyle(e,br);
+     double? signed=nativeLayout&&e is Dimension nd&&Math.Abs(Vector3d.XAxis.TransformBy(br.BlockTransform).Length-1)<1e-9?(double?)nd.Dimlfac:null;
+     EditTransform(e,br.BlockTransform,tr);
+     if(signed.HasValue&&e is Dimension d&&d.Dimlfac!=signed.Value){d.Dimlfac=signed.Value;d.RecomputeDimensionBlock(true);}
+     RepairEditableRaster(e,tr);output.Add(newid);
     }
    }
    if(!br.IsWriteEnabled)br.UpgradeOpen();br.Erase();stats.Expanded++;

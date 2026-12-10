@@ -95,13 +95,13 @@ project.WixSourceGenerated += doc =>
 $src=$src.Substring(0,$start)+$block+[Environment]::NewLine+$src.Substring($end)
 [IO.File]::WriteAllText($installer,$src,$utf8)
 $env:PATH=(Join-Path $work 'wix')+';'+$env:PATH
-& dotnet run --project '.\install\Installer.csproj' -- '2.7.14' @publish
-if($LASTEXITCODE -ne 0){throw 'Full 2.7.14 WixSharp build failed'}
-$msi=Join-Path $root 'output\AP-BIM-Tools-2.7.14.msi'
-if(!(Test-Path $msi)){throw 'Full 2.7.14 MSI not found'}
-$rc=Join-Path $root 'output\AP-BIM-Tools-2.7.14-Full-RC.msi'
+& dotnet run --project '.\install\Installer.csproj' -- '2.7.15' @publish
+if($LASTEXITCODE -ne 0){throw 'Full 2.7.15 WixSharp build failed'}
+$msi=Join-Path $root 'output\AP-BIM-Tools-2.7.15.msi'
+if(!(Test-Path $msi)){throw 'Full 2.7.15 MSI not found'}
+$rc=Join-Path $root 'output\AP-BIM-Tools-2.7.15-Full-RC.msi'
 Move-Item -LiteralPath $msi -Destination $rc -Force
-$extract=Join-Path $work 'full-2714-admin-extract'
+$extract=Join-Path $work 'full-2715-admin-extract'
 New-Item -ItemType Directory -Force $extract|Out-Null
 $p=Start-Process msiexec.exe -ArgumentList @('/a',('"'+$rc+'"'),'/qn',('TARGETDIR="'+$extract+'"'),'/norestart') -Wait -PassThru
 if($p.ExitCode -ne 0){throw "Full MSI administrative extraction failed: $($p.ExitCode)"}
@@ -122,5 +122,5 @@ if(@($actual|Where-Object {$_.Name -eq 'AP.BimTools.dll'}).Count -ne 5){throw 'F
 if(@($actual|Where-Object {$_.Name -eq 'zzz.AP.BimTools.CadExport.addin'}).Count -ne 5){throw 'Full MSI must contain all 5 CAD manifests'}
 if(@($actual|Where-Object {$_.Name -match '^(RevitAPI(UI)?|acmgd|accoremgd|acdbmgd|AcSmComponents)\.dll$'}).Count){throw 'Unexpected vendor reference packaged'}
 $hash=(Get-FileHash -LiteralPath $rc).Hash.ToLowerInvariant()
-"$hash  AP-BIM-Tools-2.7.14-Full-RC.msi"|Set-Content -LiteralPath (Join-Path $root 'output\Full-2714-SHA256.txt') -Encoding ASCII
+"$hash  AP-BIM-Tools-2.7.15-Full-RC.msi"|Set-Content -LiteralPath (Join-Path $root 'output\Full-2715-SHA256.txt') -Encoding ASCII
 Write-Host "Full multi-host candidate payload PASS: $rc"
