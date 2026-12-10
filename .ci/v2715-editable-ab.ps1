@@ -10,7 +10,7 @@ $cs=One $cs '</Project>' ('<ItemGroup><Compile Include="..\Cad\EditableLayouts.c
 [IO.File]::WriteAllText($core,$cs,$utf8)
 $p=Join-Path $CadExportRoot 'Cad\Processor.cs'
 $s=[IO.File]::ReadAllText($p,$utf8)
-$s=One $s 's.FinalDwg=Normalize(final,s.Layout,v);' 's.FinalDwg=Normalize(final,s.Layout,v);if(!j.Model)PrepareEditableLayoutFile(s.FinalDwg,s.Layout,v,Say);'
+$s=One $s 's.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);' 's.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);if(!j.Model)PrepareEditableLayoutFile(s.FinalDwg,s.Layout,v,Say);'
 $s=One $s 'expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));InDb(target,()=>LayoutManager.Current.CurrentLayout="Model");' 'ExpandNativeLayoutMerge(target,parts,say);expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));InDb(target,()=>LayoutManager.Current.CurrentLayout="Model");'
 [IO.File]::WriteAllText($p,$s,$utf8)
 $m=Join-Path $CadExportRoot 'Cad\ModelMerge.cs'
