@@ -26,7 +26,7 @@ $top=Node $doc 'Wix' @{}
 # Shared product family with full MSI; standalone replaces a same-version full install.
 # Switch editions only after closing Autodesk applications and uninstalling previous edition.
 $pkg=Node $top 'Package' @{Name='AP CAD Export 2.7.14 RC';Manufacturer='AP BIM Tools';Version=$version;UpgradeCode='39A83E67-0A17-48A0-B328-68386F8CE19B';Scope='perMachine'}
-$null=Node $pkg 'MajorUpgrade' @{AllowSameVersionUpgrades='yes';MigrateFeatures='no';Schedule='afterInstallInitialize';DowngradeErrorMessage='A newer AP BIM Tools edition is installed. Uninstall it before switching editions.'}
+$null=Node $pkg 'MajorUpgrade' @{AllowSameVersionUpgrades='yes';IgnoreLanguage='yes';MigrateFeatures='no';Schedule='afterInstallInitialize';DowngradeErrorMessage='A newer AP BIM Tools edition is installed. Uninstall it before switching editions.'}
 $null=Node $pkg 'MediaTemplate' @{EmbedCab='yes'}
 function New-PayloadDir($parent,[string]$name,[string]$key){return ,(Node $parent 'Directory' @{Id=(Id 'D' $key);Name=$name})}
 function PutFile($parent,[string]$source,[string]$key){

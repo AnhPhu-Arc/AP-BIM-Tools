@@ -51,6 +51,7 @@ project.WixSourceGenerated += doc =>
     }
     var upgrade = pkg.Elements().Single(x => x.Name.LocalName == "MajorUpgrade");
     upgrade.SetAttributeValue("AllowSameVersionUpgrades", "yes");
+    upgrade.SetAttributeValue("IgnoreLanguage", "yes");
     upgrade.SetAttributeValue("MigrateFeatures", "no");
     upgrade.SetAttributeValue("Schedule", "afterInstallInitialize");
     var roam = pkg.Descendants().SingleOrDefault(x => (x.Name.LocalName == "StandardDirectory" || x.Name.LocalName == "Directory") && (string)x.Attribute("Id") == "AppDataFolder");
