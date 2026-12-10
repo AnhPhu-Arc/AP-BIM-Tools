@@ -82,7 +82,7 @@ namespace CadSheetExport {
    }
   }
   sealed class EditStats {
-   public int Kept,Trimmed,Outside,Expanded;
+   public int Kept,Trimmed,Outside,Expanded,DimNormalized,DimResized;
    public readonly Dictionary<string,int> NativeBoundary=new Dictionary<string,int>(StringComparer.Ordinal);
    public void Note(Entity e){string k=e.GetType().Name;int n;NativeBoundary.TryGetValue(k,out n);NativeBoundary[k]=n+1;}
    public readonly List<ObjectId> Order=new List<ObjectId>();
@@ -347,10 +347,91 @@ namespace CadSheetExport {
    }
    if(!curve.IsWriteEnabled)curve.UpgradeOpen();curve.Erase();stats.Trimmed++;if(n==0)stats.Outside++;
   }
+  // Model C uses paper millimetres. The native dimension still measures
+  // its original geometry through LFAC; only its graphic-size variables
+  // are materialized in paper units. A plausible source paper size is kept.
+  const double DefaultPaperDimHeight=2.5,MinPaperDimHeight=1.0,MaxPaperDimHeight=7.0;
+  static bool PaperDimHeightOK(double h){return !double.IsNaN(h)&&!double.IsInfinity(h)&&h>=MinPaperDimHeight-1e-6&&h<=MaxPaperDimHeight+1e-6;}
+  static double DimGlyphHeight(Dimension d,Transaction tr){
+   if(d.DimBlockId.IsNull)return 0;
+   var def=tr.GetObject(d.DimBlockId,OpenMode.ForRead) as BlockTableRecord;
+   if(def==null)return 0;
+   double height=0;
+   foreach(ObjectId id in def){
+    var e=tr.GetObject(id,OpenMode.ForRead);
+    if(e is MText mt)height=Math.Max(height,mt.TextHeight);
+    else if(e is DBText dt)height=Math.Max(height,dt.Height);
+   }
+   return height;
+  }
+  static double PaperLength(double value,double factor,double fallback,double max){
+   double v=value*factor;
+   if(double.IsNaN(v)||double.IsInfinity(v)||Math.Abs(v)>max)return fallback;
+   return v;
+  }
+  static void NormalizePaperDimension(Dimension d,Transaction tr,EditStats stats){
+   // Capture the measurement and the complete original override text before
+   // modifying style data. Never use a new numeric override to fake a value.
+   double lfac=d.Dimlfac;
+   double? raw=RawDimLength(d);
+   string original=d.DimensionText??"";
+   bool annotative=d.Annotative==AnnotativeStates.True;
+   double overall=d.Dimscale;
+   if(annotative||overall<=0||double.IsNaN(overall)||double.IsInfinity(overall))overall=1;
+   double ht=d.Dimtxt,asz=d.Dimasz,exe=d.Dimexe,exo=d.Dimexo,gap=d.Dimgap,dli=d.Dimdli,cen=d.Dimcen;
+   NormalizeFixedDimText(d,tr,ref ht);
+   double nominal=ht*overall;
+   // A source dim that was already projected correctly needs no arbitrary
+   // resizing. When nominal size is invalid, retain semantic content and
+   // use a conventional 2.5 mm engineering annotation height.
+   bool resize=!PaperDimHeightOK(nominal);
+   double wanted=resize?DefaultPaperDimHeight:nominal;
+   double graphicFactor=overall;
+   if(resize&&nominal>1e-12&&!double.IsInfinity(nominal)&&!double.IsNaN(nominal))graphicFactor*=wanted/nominal;
+   d.Annotative=AnnotativeStates.False;
+   d.Dimscale=1;
+   d.Dimtxt=wanted;
+   d.Dimasz=Math.Abs(PaperLength(asz,graphicFactor,wanted,12));
+   d.Dimexe=PaperLength(exe,graphicFactor,1.5,15);
+   d.Dimexo=PaperLength(exo,graphicFactor,1,15);
+   d.Dimgap=PaperLength(gap,graphicFactor,0.625,12);
+   d.Dimdli=PaperLength(dli,graphicFactor,7.5,30);
+   d.Dimcen=PaperLength(cen,graphicFactor,0,15);
+   d.Dimlfac=lfac;
+   if((d.DimensionText??"")!=original)d.DimensionText=original;
+   if(resize)d.ResetTextDefinedSize();
+   d.RecomputeDimensionBlock(true);
+   double glyph=DimGlyphHeight(d,tr);
+   if(glyph>MaxPaperDimHeight+1e-6){
+    // Remove only inline height formatting that can override the corrected
+    // DIMTXT. All literal text, measurement tokens and other formatting stay.
+    string corrected=System.Text.RegularExpressions.Regex.Replace(original,@"(?<!\\)\\H[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[xX]?;","");
+    if(corrected!=original)d.DimensionText=corrected;
+    d.ResetTextDefinedSize();
+    d.Dimtxt=DefaultPaperDimHeight;
+    d.Dimscale=1;d.Dimlfac=lfac;
+    d.RecomputeDimensionBlock(true);
+    glyph=DimGlyphHeight(d,tr);
+    resize=true;
+   }
+   double? after=RawDimLength(d);
+   if(!DimNear(lfac,d.Dimlfac)||raw.HasValue&&(!after.HasValue||!DimNear(raw.Value,after.Value)))
+    throw new System.Exception("Paper DIM changed definition or LFAC | "+d.Handle);
+   if(!PaperDimHeightOK(d.Dimtxt*d.Dimscale)||glyph>MaxPaperDimHeight+1e-6)
+    throw new System.Exception("Paper DIM height not normalized | "+d.Handle+" | nominal="+DimNum(nominal)+" | glyph="+DimNum(glyph));
+   stats.DimNormalized++;if(resize)stats.DimResized++;
+  }
+  static void VerifyPaperDimension(Dimension d,Transaction tr){
+   if(d.Annotative==AnnotativeStates.True||!DimNear(d.Dimscale,1)||!PaperDimHeightOK(d.Dimtxt*d.Dimscale))
+    throw new System.Exception("Persisted paper DIM scale invalid | "+d.Handle);
+   double glyph=DimGlyphHeight(d,tr);
+   if(glyph>MaxPaperDimHeight+1e-6)throw new System.Exception("Persisted paper DIM glyph oversized | "+d.Handle+" | height="+DimNum(glyph));
+  }
   static void EditPhysicalEntity(Database db,Transaction tr,BlockTableRecord model,ObjectId id,EditBoundary boundary,EditStats stats,int depth){
    if(depth>32)throw new System.Exception("Editable block nesting limit");
    var e=EditEntity(tr,id,OpenMode.ForWrite);if(e==null)throw new System.Exception("Non-entity in projection");
    if(!EditVisible(e,tr)){e.Erase();stats.Outside++;return;}
+   if(e is Dimension projectedDim)NormalizePaperDimension(projectedDim,tr,stats);
    var ext=EditBounds(e);int relation=boundary.Classify(ext);
    if(relation<0){e.Erase();stats.Outside++;return;}
    if(e is BlockReference br){
@@ -378,6 +459,7 @@ namespace CadSheetExport {
    if(!e.Visible){e.Erase();stats.Outside++;return;}
    if(e is BlockReference br)CheckUnclippedBlock(br,tr,new HashSet<ObjectId>(),0);
    if(e is Viewport||e is ProxyEntity||e is Ole2Frame||e is UnderlayReference)throw new System.Exception("Unsupported paper entity "+e.GetType().Name+" | "+e.Handle);
+   if(e is Dimension paperDim)NormalizePaperDimension(paperDim,tr,stats);
    RepairEditableRaster(e,tr);stats.Kept++;stats.Order.Add(e.ObjectId);
   }
   static void CheckWithinEnvelope(Entity e,Extents3d envelope){
@@ -484,6 +566,7 @@ namespace CadSheetExport {
      CheckWithinEnvelope(e,rec.Bounds);
      var d=e as Dimension;
      if(d!=null){
+      VerifyPaperDimension(d,tr);
       var raw=RawDimLength(d);
       if((rec.DimRaw.HasValue&&(!raw.HasValue||!DimNear(raw.Value,rec.DimRaw.Value)))||!DimNear(d.Dimlfac,rec.DimFactor)||!DimNear(d.Dimscale,rec.DimAppearance)||(d.DimensionText??"")!=rec.DimText)
        throw new System.Exception("Reopened Dimension definition/scale changed | "+DimDiagnostics(d,1,rec.DimRaw,raw,rec.DimFactor));
@@ -503,37 +586,59 @@ namespace CadSheetExport {
   sealed class UniformEditGrid {
    public readonly double[] X,Y;
    public readonly Extents3d[] Frames,Envelopes;
-   public readonly double Gap;
-   public UniformEditGrid(Extents3d[] f,int cols,double requested,Extents3d[] e){
-    if(f.Length==0||f.Length!=e.Length||cols<1||requested<0||double.IsNaN(requested)||double.IsInfinity(requested))throw new System.Exception("Invalid uniform grid inputs");
-    Frames=f;Envelopes=e;X=new double[f.Length];Y=new double[f.Length];
-    int nc=Math.Min(cols,f.Length),nr=(f.Length-1)/cols+1;
-    var widths=new double[nc];var heights=new double[nr];
+   public readonly double GapX,GapY;
+   public readonly bool Adjusted;
+   public double Gap {get{return GapX;}}
+   readonly int cols;
+   public UniformEditGrid(Extents3d[] f,int columns,double requested,Extents3d[] e,double? vertical=null){
+    double gy=vertical??requested;
+    if(f.Length==0||f.Length!=e.Length||columns<1||requested<0||gy<0||double.IsNaN(requested)||double.IsInfinity(requested)||double.IsNaN(gy)||double.IsInfinity(gy))throw new System.Exception("Invalid paper frame grid inputs");
+    Frames=f;Envelopes=e;cols=columns;X=new double[f.Length];Y=new double[f.Length];
     double left=0,right=0,top=0,bottom=0;
     for(int i=0;i<f.Length;i++){
-     var a=f[i];var b=e[i];double w=a.MaxPoint.X-a.MinPoint.X,h=a.MaxPoint.Y-a.MinPoint.Y;
-     if(w<=0||h<=0||!ValidFrame(a)||!ValidFrame(b))throw new System.Exception("Invalid uniform grid frame");
-     widths[i%cols]=Math.Max(widths[i%cols],w);heights[i/cols]=Math.Max(heights[i/cols],h);
+     var a=f[i];var b=e[i];
+     if(!ValidFrame(a)||!ValidFrame(b))throw new System.Exception("Invalid paper frame "+(i+1));
      left=Math.Max(left,a.MinPoint.X-b.MinPoint.X);
      right=Math.Max(right,b.MaxPoint.X-a.MaxPoint.X);
      top=Math.Max(top,b.MaxPoint.Y-a.MaxPoint.Y);
      bottom=Math.Max(bottom,a.MinPoint.Y-b.MinPoint.Y);
     }
-    Gap=requested+Math.Max(left+right,top+bottom);
-    var cx=new double[nc];var ry=new double[nr];
-    for(int j=1;j<nc;j++)cx[j]=cx[j-1]+widths[j-1]+Gap;
-    for(int j=1;j<nr;j++)ry[j]=ry[j-1]-heights[j-1]-Gap;
-    for(int i=0;i<f.Length;i++){X[i]=cx[i%cols];Y[i]=ry[i/cols];}
-    for(int i=0;i<f.Length;i++)for(int j=0;j<i;j++){
-     var a=e[i];var b=e[j];var u=Insert(i);var v=Insert(j);
+    // Exact paper frame gaps first, regardless of annotation extents.
+    // Different paper widths use row-wise exact gaps; common widths
+    // naturally align the columns. Rows align at the top-left corners.
+    GapX=requested;GapY=gy;
+    Layout(GapX,GapY);
+    if(HasOverlap()){
+     // Preserve all native geometry. Only enlarge if the exact frame gap
+     // would REALLY cause an envelope collision. Report both actual gaps.
+     GapX=requested+left+right;GapY=gy+top+bottom;
+     Adjusted=true;Layout(GapX,GapY);
+     if(HasOverlap())throw new System.Exception("Paper frame grid collision after safety spacing");
+    }
+   }
+   void Layout(double gx,double gy){
+    double y=0;
+    for(int start=0;start<Frames.Length;start+=cols){
+     double x=0,rowHeight=0;int end=Math.Min(Frames.Length,start+cols);
+     for(int i=start;i<end;i++){
+      var f=Frames[i];X[i]=x;Y[i]=y;
+      x+=f.MaxPoint.X-f.MinPoint.X+gx;rowHeight=Math.Max(rowHeight,f.MaxPoint.Y-f.MinPoint.Y);
+     }
+     y-=rowHeight+gy;
+    }
+   }
+   bool HasOverlap(){
+    for(int i=0;i<Frames.Length;i++)for(int j=0;j<i;j++){
+     var a=Envelopes[i];var b=Envelopes[j];var u=Insert(i);var v=Insert(j);
      double dx=Math.Min(a.MaxPoint.X+u.X,b.MaxPoint.X+v.X)-Math.Max(a.MinPoint.X+u.X,b.MinPoint.X+v.X);
      double dy=Math.Min(a.MaxPoint.Y+u.Y,b.MaxPoint.Y+v.Y)-Math.Max(a.MinPoint.Y+u.Y,b.MinPoint.Y+v.Y);
-     if(dx>1e-6&&dy>1e-6)throw new System.Exception("Uniform editable grid overlap "+(j+1)+" / "+(i+1));
+     if(dx>1e-6&&dy>1e-6)return true;
     }
+    return false;
    }
    public Point3d Insert(int i){return new Point3d(X[i]-Frames[i].MinPoint.X,Y[i]-Frames[i].MaxPoint.Y,0);}
   }
-  static void MergeEditable(List<SheetItem> sheets,string path,DwgVersion version,int columns,double gap,Action<string> say,Dictionary<string,Extents3d> frames,Dictionary<string,Extents3d> envelopes,Dictionary<string,Point2d[]> clips){
+  static void MergeEditable(List<SheetItem> sheets,string path,DwgVersion version,int columns,double gap,Action<string> say,Dictionary<string,Extents3d> frames,Dictionary<string,Extents3d> envelopes,Dictionary<string,Point2d[]> clips,double? gapY=null){
    if(sheets.Count==0||frames==null||envelopes==null||clips==null)throw new System.Exception("Editable Model inputs missing");
    var total=System.Diagnostics.Stopwatch.StartNew();
    CheckGridMath();
@@ -553,7 +658,8 @@ namespace CadSheetExport {
        var sm=(BlockTableRecord)st.GetObject(sbt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
        var ids=EditDrawOrder(sm,st);
        if(ids.Count==0)throw new System.Exception("Empty projected sheet");
-       if(i==0)target.Insunits=src.Insunits;
+       if(src.Insunits!=UnitsValue.Millimeters&&src.Insunits!=UnitsValue.Undefined)throw new System.Exception("Model C requires millimetre DWG units | "+src.Insunits);
+       if(i==0)target.Insunits=UnitsValue.Millimeters;
        // First process in original paper coordinates; place only after all final extents are known.
        InDb(target,()=>{using(var dt=target.TransactionManager.StartTransaction()){
         var bt=(BlockTable)dt.GetObject(target.BlockTableId,OpenMode.ForRead);
@@ -588,6 +694,7 @@ namespace CadSheetExport {
       }
       sheetObjects.Add(new List<ObjectId>(stats.Order));
       if(stats.NativeBoundary.Count>0)say("EDITABLE NATIVE RETAINED | "+sheet.Number+" | "+string.Join(", ",stats.NativeBoundary.OrderBy(k=>k.Key).Select(k=>k.Key+"="+k.Value)));
+      if(stats.DimNormalized>0)say("EDITABLE DIM PAPER | "+sheet.Number+" | count="+stats.DimNormalized+" | resized="+stats.DimResized);
       say("EDITABLE SHEET "+sheet.Number+" | row="+(i/columns+1)+" | col="+(i%columns+1)+" | native="+stats.Kept+" | trimmed="+stats.Trimmed+" | outside="+stats.Outside+" | expanded="+stats.Expanded+" | ms="+sheetClock.ElapsedMilliseconds);
      }catch(System.Exception ex){throw new System.Exception("EDITABLE MODEL | "+sheet.Number+" | "+ex.Message,ex);}
     }
@@ -596,8 +703,9 @@ namespace CadSheetExport {
     // including whole annotations crossing a viewport. No XCLIP wrapper.
     say("PERF editable geometry ms="+total.ElapsedMilliseconds);
     var placementClock=System.Diagnostics.Stopwatch.StartNew();
-    var grid=new UniformEditGrid(frameList,columns,gap,measured);
-    say("EDITABLE GRID GAP | requested="+gap+" | actual="+grid.Gap);
+    var grid=new UniformEditGrid(frameList,columns,gap,measured,gapY);
+    say("EDITABLE GRID GAP | requested X="+gap+" Y="+(gapY??gap)+" mm | actual X="+grid.GapX+" Y="+grid.GapY+" mm");
+    if(grid.Adjusted)say("EDITABLE GRID ADJUSTED | X="+grid.GapX+" mm; Y="+grid.GapY+" mm");
     for(int i=0;i<sheets.Count;i++){
      var shift=Matrix3d.Displacement(grid.Insert(i)-Point3d.Origin);
      var envelope=ShiftEnvelope(grid.Envelopes[i],shift);
@@ -752,9 +860,15 @@ namespace CadSheetExport {
     var g=new FrameGrid(new[]{frame,frame,frame,frame},2,10,new[]{env,frame,frame,frame});
     if(g.X[1]-g.X[0]<env.MaxPoint.X+10-1e-6)throw new System.Exception("Retained MText envelope spacing failed");
     var ugrid=new UniformEditGrid(new[]{frame,frame,frame,frame},2,10,new[]{env,frame,frame,frame});
-    if(Math.Abs(ugrid.X[1]-ugrid.X[0]-100-ugrid.Gap)>1e-7||Math.Abs(ugrid.Y[0]-ugrid.Y[2]-100-ugrid.Gap)>1e-7||ugrid.X[1]!=ugrid.X[3])throw new System.Exception("Uniform grid fixture failed");
+    if(Math.Abs(ugrid.X[1]-ugrid.X[0]-100-ugrid.GapX)>1e-7||Math.Abs(ugrid.Y[0]-ugrid.Y[2]-100-ugrid.GapY)>1e-7||ugrid.X[1]!=ugrid.X[3])throw new System.Exception("Uniform grid fixture failed");
     var regular=new UniformEditGrid(new[]{frame,frame,frame,frame},2,10,new[]{frame,frame,frame,frame});
     if(Math.Abs(regular.Gap-10)>1e-9)throw new System.Exception("Unexpected gap enlargement");
+    var smallOverflow=new Extents3d(new Point3d(0,0,0),new Point3d(103,100,0));
+    var exact=new UniformEditGrid(new[]{frame,frame,frame,frame},2,10,new[]{smallOverflow,frame,frame,frame},25);
+    if(exact.Adjusted||!DimNear(exact.X[1],110)||!DimNear(exact.Y[2],-125))throw new System.Exception("Exact X/Y mm gap fixture failed");
+    var wide=new Extents3d(new Point3d(0,0,0),new Point3d(150,100,0));
+    var mixed=new UniformEditGrid(new[]{wide,frame,frame,frame},2,10,new[]{wide,frame,frame,frame},25);
+    if(mixed.Adjusted||!DimNear(mixed.X[1],160)||!DimNear(mixed.X[3],110))throw new System.Exception("Mixed frame edge gap fixture failed");
     foreach(double scale in new[]{0.01,0.02,0.04,0.05,0.1,1.0}){
      var d=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(1000,0,0),new Point3d(500,300,0),"",db.Dimstyle);
      ms.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
@@ -766,6 +880,14 @@ namespace CadSheetExport {
      EditTransform(d,Matrix3d.Displacement(new Vector3d(100,100,0)),tr);
      if(!DimNear(RawDimLength(d).Value*d.Dimlfac,1000)||Math.Abs(d.Dimtxt*d.Dimscale-250*scale)>1e-6)
       throw new System.Exception("Dimension placement fixture failed: "+DimDiagnostics(d,scale,1000,RawDimLength(d),1));
+    }
+    foreach(double height in new[]{2.5,3.5,250.0,0.025}){
+     var d=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(100,0,0),new Point3d(50,30,0),"",db.Dimstyle);
+     ms.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
+     d.Annotative=AnnotativeStates.False;d.Dimscale=1;d.Dimtxt=height;d.Dimlfac=10;d.RecomputeDimensionBlock(true);
+     NormalizePaperDimension(d,tr,stats);VerifyPaperDimension(d,tr);
+     double wanted=PaperDimHeightOK(height)?height:DefaultPaperDimHeight;
+     if(!DimNear(d.Dimtxt,wanted)||!DimNear(RawDimLength(d).Value*d.Dimlfac,1000))throw new System.Exception("Native paper DIM normalization fixture failed | "+height);
     }
     tr.Abort(); // fixture never changes project drawings
    }});
