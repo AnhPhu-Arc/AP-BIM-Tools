@@ -106,6 +106,44 @@ namespace CadSheetExport {
    public Point3d[] Points;
    public Extents3d Bounds;
    public double Glyph;
+   public NativeABTextMark[] Rendered;
+  }
+  sealed class NativeABTextMark {
+   public Point3d Point;
+   public string Content;
+   public double Height;
+  }
+  static NativeABTextMark NativeABTextAnchor(Entity e){
+   if(e is MText mt)return new NativeABTextMark{Point=mt.Location,Content=mt.Contents,Height=mt.TextHeight};
+   if(e is DBText t)return new NativeABTextMark{Point=t.IsDefaultAlignment?t.Position:t.AlignmentPoint,Content=t.TextString,Height=t.Height};
+   return null;
+  }
+  static NativeABTextMark MoveNativeABText(NativeABTextMark t,Matrix3d xf){return new NativeABTextMark{Point=t.Point.TransformBy(xf),Content=t.Content,Height=t.Height};}
+  static NativeABTextMark[] NativeABRenderedText(Dimension d){
+   var pieces=new DBObjectCollection();
+   try{
+    d.Explode(pieces); // transient graphics only; never append or erase DIM
+    return pieces.Cast<DBObject>().OfType<Entity>().Select(NativeABTextAnchor).Where(t=>t!=null).ToArray();
+   }finally{foreach(DBObject obj in pieces)obj.Dispose();}
+  }
+  static bool NativeABTextMatches(NativeABTextMark a,NativeABTextMark b){
+   return a!=null&&b!=null&&a.Content==b.Content&&DimNear(a.Height,b.Height)&&a.Point.DistanceTo(b.Point)<=Math.Max(1e-4,Math.Abs(a.Height)*0.05);
+  }
+  static bool NativeABRenderedMatches(NativeABTextMark[] expected,NativeABTextMark[] actual){
+   if(expected.Length!=actual.Length)return false;
+   var left=actual.ToList();
+   foreach(var t in expected){int i=left.FindIndex(x=>NativeABTextMatches(t,x));if(i<0)return false;left.RemoveAt(i);}
+   return true;
+  }
+  static void RestoreNativeABText(Entity e,NativeABTextMark expected,Database db){
+   if(NativeABTextMatches(expected,NativeABTextAnchor(e)))return;
+   if(!e.IsWriteEnabled)e.UpgradeOpen();
+   if(e is MText mt)mt.Location=expected.Point;
+   else if(e is DBText t){
+    if(t.IsDefaultAlignment)t.Position=expected.Point;
+    else{t.AlignmentPoint=expected.Point;t.AdjustAlignment(db);}
+   }
+   if(!NativeABTextMatches(expected,NativeABTextAnchor(e)))throw new System.Exception("AB B TEXT anchor/content mismatch | "+e.Handle);
   }
   static Point3d[] NativeABLinearPoints(Dimension d){
    if(d is RotatedDimension r)return new[]{r.XLine1Point,r.XLine2Point,r.DimLinePoint};
@@ -114,7 +152,7 @@ namespace CadSheetExport {
   }
   static NativeABPlacement CaptureNativeABPlacement(Dimension d,Transaction tr){
    return new NativeABPlacement{Text=d.TextPosition,Default=d.UsingDefaultTextPosition,
-    Points=NativeABLinearPoints(d),Bounds=EditBounds(d),Glyph=DimGlyphHeight(d,tr)};
+    Points=NativeABLinearPoints(d),Bounds=EditBounds(d),Glyph=DimGlyphHeight(d,tr),Rendered=NativeABRenderedText(d)};
   }
   static double NativeABPositionTolerance(NativeABPlacement p){
    return Math.Max(1e-4,Math.Max(0,p.Glyph)*0.05);
@@ -129,6 +167,7 @@ namespace CadSheetExport {
     throw new System.Exception("AB B DIM text position mismatch | "+stage+" | "+d.Handle+" | expected="+expected.Text+" | actual="+actual.Text);
    // Also compare the actual rendered entity envelope. A stale anonymous
    // *D block can be wrong even if TextPosition itself is correct.
+   if(!NativeABRenderedMatches(expected.Rendered,actual.Rendered))throw new System.Exception("AB B DIM rendered TEXT mismatch | "+stage+" | "+d.Handle+" | expected="+expected.Rendered.Length+" | actual="+actual.Rendered.Length);
    double visualTol=Math.Max(tol,Math.Max(0,expected.Glyph)*0.5);
    if(actual.Bounds.MinPoint.DistanceTo(expected.Bounds.MinPoint)>visualTol||
       actual.Bounds.MaxPoint.DistanceTo(expected.Bounds.MaxPoint)>visualTol)
@@ -145,7 +184,7 @@ namespace CadSheetExport {
    var expected=new NativeABPlacement{
     Text=before.Text.TransformBy(xf),Default=before.Default,
     Points=before.Points.Select(p=>p.TransformBy(xf)).ToArray(),
-    Bounds=new Extents3d(before.Bounds.MinPoint.TransformBy(xf),before.Bounds.MaxPoint.TransformBy(xf)),Glyph=before.Glyph
+    Bounds=new Extents3d(before.Bounds.MinPoint.TransformBy(xf),before.Bounds.MaxPoint.TransformBy(xf)),Glyph=before.Glyph,Rendered=before.Rendered.Select(t=>MoveNativeABText(t,xf)).ToArray()
    };
    d.TransformBy(xf);
    if(expected.Default){
@@ -165,10 +204,70 @@ namespace CadSheetExport {
     d.RecomputeDimensionBlock(true);expected.Default=false;
     if(say!=null)say("AB B DIM DEFAULT POSITION RETAINED AS EXPLICIT | "+d.Handle);
    }
+   if(!NativeABRenderedMatches(expected.Rendered,NativeABRenderedText(d))){
+    d.DimBlockId=ObjectId.Null;
+    d.TextPosition=expected.Text;d.UsingDefaultTextPosition=false;expected.Default=false;
+    d.RecomputeDimensionBlock(true);
+    if(say!=null)say("AB B DIM CACHE REBUILT | "+d.Handle);
+   }
    AssertNativeABPlacement(d,tr,expected,"translated");
   }
+  // Verify the cross-database clone against ORIGINAL source coordinates,
+  // including nested definitions. Never accept the already-cloned wrapper
+  // as the sole reference for the expected annotation positions.
+  static void VerifyNativeABSourceClone(Database src,Database target,Transaction st,Transaction dt,ObjectIdCollection roots,IdMapping map,Action<string> say){
+   var mapped=new Dictionary<ObjectId,ObjectId>();
+   foreach(IdPair pair in map)if(!pair.Key.IsNull&&!pair.Value.IsNull)mapped[pair.Key]=pair.Value;
+   var dims=new Dictionary<ObjectId,NativeABPlacement>();
+   var texts=new Dictionary<ObjectId,NativeABTextMark>();
+   InDb(src,()=>{
+    var seen=new HashSet<ObjectId>();var todo=new Stack<ObjectId>(roots.Cast<ObjectId>());
+    while(todo.Count>0){
+     var id=todo.Pop();if(id.IsErased||!seen.Add(id))continue;
+     var e=EditEntity(st,id,OpenMode.ForRead);if(e==null)continue;
+     if(e is BlockReference br){
+      var b=(BlockTableRecord)st.GetObject(br.BlockTableRecord,OpenMode.ForRead);
+      if(!b.IsFromExternalReference&&!b.IsFromOverlayReference&&!b.IsDependent)
+       foreach(ObjectId child in b)todo.Push(child);
+      continue;
+     }
+     var mark=NativeABTextAnchor(e);
+     if(!(e is Dimension)&&mark==null)continue;
+     ObjectId clone;
+     if(!mapped.TryGetValue(id,out clone))throw new System.Exception("AB B source annotation missing clone | "+e.Handle);
+     if(e is Dimension d)dims[clone]=CaptureNativeABPlacement(d,st);
+     else texts[clone]=mark;
+    }
+   });
+   InDb(target,()=>{
+    foreach(var kv in dims){
+     var d=EditEntity(dt,kv.Key,OpenMode.ForRead) as Dimension;
+     if(d==null)throw new System.Exception("AB B source DIM clone type changed");
+     var expected=kv.Value;
+     if(d.TextPosition.DistanceTo(expected.Text)>NativeABPositionTolerance(expected)||
+        d.UsingDefaultTextPosition!=expected.Default||
+        !NativeABRenderedMatches(expected.Rendered,NativeABRenderedText(d))){
+      if(!d.IsWriteEnabled)d.UpgradeOpen();
+      d.DimBlockId=ObjectId.Null;d.TextPosition=expected.Text;
+      d.UsingDefaultTextPosition=expected.Default;d.RecomputeDimensionBlock(true);
+      if(d.TextPosition.DistanceTo(expected.Text)>NativeABPositionTolerance(expected)||
+         !NativeABRenderedMatches(expected.Rendered,NativeABRenderedText(d))){
+       d.TextPosition=expected.Text;d.UsingDefaultTextPosition=false;expected.Default=false;
+       d.RecomputeDimensionBlock(true);
+      }
+     }
+     AssertNativeABPlacement(d,dt,expected,"original DWG to clone");
+    }
+    foreach(var kv in texts){
+     var e=EditEntity(dt,kv.Key,OpenMode.ForRead);
+     if(e==null)throw new System.Exception("AB B source TEXT clone type changed");
+     RestoreNativeABText(e,kv.Value,target);
+    }
+   });
+   say("AB B ORIGINAL ANNOTATION CLONE VERIFIED | dims="+dims.Count+" | text="+texts.Count);
+  }
   static void VerifyNativeABMergedDimPositions(Database db,Dictionary<string,NativeABPlacement> expected,Action<string> say){
-   using(var tr=db.TransactionManager.StartTransaction()){
+   InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
     int count=0;
@@ -183,7 +282,7 @@ namespace CadSheetExport {
     }
     if(count!=expected.Count)throw new System.Exception("AB B merged DIM count mismatch | "+count+"/"+expected.Count);
     say("AB B DIM POSITION REOPEN OK | count="+count);
-   }
+   }});
   }
   // A/B-specific expansion: do not use Model C's DIM projection transform.
   // A scaled source block containing native DIM is retained as a block;
@@ -209,7 +308,11 @@ namespace CadSheetExport {
       if(mergedB)TransformNativeABMergedDimension(d,sourceDim,br.BlockTransform,tr,say);
       else d.TransformBy(br.BlockTransform);
       AssertNativeABDim(d,tr,before,false);
-     }else EditTransform(e,br.BlockTransform,tr);
+     }else{
+      var originalText=mergedB?NativeABTextAnchor(EditEntity(tr,old,OpenMode.ForRead)):null;
+      EditTransform(e,br.BlockTransform,tr);
+      if(originalText!=null)RestoreNativeABText(e,MoveNativeABText(originalText,br.BlockTransform),db);
+     }
      RepairEditableRaster(e,tr);output.Add(id);
     }
    }
