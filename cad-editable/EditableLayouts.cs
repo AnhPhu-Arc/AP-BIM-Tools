@@ -599,11 +599,10 @@ namespace CadSheetExport {
    if(a.IsTransparencyOverridden)b.Transparency=a.Transparency;
    if(a.IsPlotStyleOverridden)b.PlotStyleNameId=a.PlotStyleNameId;
   }
-  static void ExpandNativeLayoutMerge(Database db,List<LayerAndLayout> parts,Action<string> say){
+  static List<NativeABGroup> ExpandNativeLayoutMerge(Database db,List<LayerAndLayout> parts,Action<string> say){
    var groups=new List<NativeABGroup>();
-   // Existing Mode B has already built real layout tabs and restored
-   // source viewport cameras/frozen layers. Expand its synthetic wrappers
-   // after that, and replace wrapper-layer isolation by entity-layer isolation.
+   // Expand after all layout tabs are created, BEFORE the sole viewport
+   // activation pass. Preserve each sheet's layer ownership and draw order.
    InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
@@ -637,41 +636,22 @@ namespace CadSheetExport {
    // graphical meaning. Scan once and repair only incorrect local order.
    // Avoid one unconditional native sort of hundreds of thousands of IDs.
    InDb(db,()=>FixSheetDrawOrder(db,groups.Select(g=>g.Order).ToList(),say));
-   var all=new HashSet<ObjectId>(groups.SelectMany(g=>g.Layers.Values));
-   say("AB B VIEWPORT ISOLATION BEGIN | sheets="+parts.Count+" | layers="+all.Count);
-   for(int i=0;i<parts.Count;i++){
-    int index=i;var g=groups[i];
-    say("AB B VIEWPORT ACTIVATE "+(i+1)+"/"+parts.Count+" | "+g.Name);
-    InDb(db,()=>LayoutManager.Current.CurrentLayout=g.Name);
-    using(var tr=db.TransactionManager.StartTransaction()){
-     foreach(var snapshot in parts[index].ViewportStates){
-      var vp=(Viewport)tr.GetObject(snapshot.Id,OpenMode.ForWrite);
-      var frozen=new HashSet<ObjectId>(vp.GetFrozenLayers().Cast<ObjectId>());
-      var mine=new HashSet<ObjectId>(g.Layers.Values);
-      var add=new HashSet<ObjectId>(all.Where(id=>!mine.Contains(id)));
-      foreach(var pair in g.Layers){
-       if(frozen.Contains(pair.Key))add.Add(pair.Value);
-       var old=(LayerTableRecord)tr.GetObject(pair.Key,OpenMode.ForRead);
-       var layer=(LayerTableRecord)tr.GetObject(pair.Value,OpenMode.ForWrite);
-       CopyNativeABViewportOverrides(old,layer,vp.ObjectId);
-      }
-      add.ExceptWith(frozen);
-      if(add.Count>0){
-       say("AB B VP FREEZE BEGIN | "+g.Name+" | "+vp.Handle+" | layers="+add.Count);
-       bool locked=vp.Locked;vp.Locked=false;
-       vp.FreezeLayersInViewport(new ObjectIdCollection(add.ToArray()).GetEnumerator());
-       vp.Locked=locked;
-       say("AB B VP FREEZE OK | "+g.Name+" | "+vp.Handle);
-      }
-      var expected=new HashSet<string>(frozen.Concat(add).Select(x=>x.Handle.ToString()),StringComparer.OrdinalIgnoreCase);
-      snapshot.ExpectedFrozenHandles=expected.ToArray();
-      snapshot.AssertFrozen(vp);snapshot.Assert(vp,true);
-     }
-     tr.Commit();
-    }
-    say("AB B VIEWPORT ISOLATION "+(i+1)+"/"+parts.Count+" | "+g.Name);
+   return groups;
+  }
+  // Combine original viewport freeze and native entity isolation in a
+  // single native call, while the owning layout is already current.
+  static ObjectIdCollection NativeABCombinedFreeze(Transaction tr,Viewport vp,NativeABGroup group,HashSet<ObjectId> all, IEnumerable<ObjectId> original){
+   var frozen=new HashSet<ObjectId>(original);
+   var mine=new HashSet<ObjectId>(group.Layers.Values);
+   var combined=new HashSet<ObjectId>(frozen);
+   combined.UnionWith(all.Where(id=>!mine.Contains(id)));
+   foreach(var pair in group.Layers){
+    if(frozen.Contains(pair.Key))combined.Add(pair.Value);
+    var old=(LayerTableRecord)tr.GetObject(pair.Key,OpenMode.ForRead);
+    var layer=(LayerTableRecord)tr.GetObject(pair.Value,OpenMode.ForWrite);
+    CopyNativeABViewportOverrides(old,layer,vp.ObjectId);
    }
-   say("AB B VIEWPORT ISOLATION COMPLETE");
+   return new ObjectIdCollection(combined.ToArray());
   }
   static void VerifyNativeLayoutIsolation(Database db,Action<string> say=null){
    using(var tr=db.TransactionManager.StartTransaction()){
