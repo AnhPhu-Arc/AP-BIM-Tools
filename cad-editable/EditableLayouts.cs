@@ -309,11 +309,26 @@ namespace CadSheetExport {
    string name=NativeABLayerPrefix+sheet.ToString("D5")+"_"+old.Handle+"_"+suffix;
    if(lt.Has(name))throw new System.Exception("Native Layout isolation layer already exists "+name);
    if(!lt.IsWriteEnabled)lt.UpgradeOpen();
-   var layer=new LayerTableRecord{Name=name,Color=old.Color,LinetypeObjectId=old.LinetypeObjectId,LineWeight=old.LineWeight,
-    IsPlottable=old.IsPlottable,Transparency=old.Transparency,IsOff=old.IsOff,Description=old.Description};
+   // AutoCAD 2021 requires a resident LayerTableRecord for Transparency
+   // (and other database-dependent properties). Register first, then copy.
+   var layer=new LayerTableRecord{Name=name};
+   var id=lt.Add(layer);
+   tr.AddNewlyCreatedDBObject(layer,true);
+   if(id.IsNull||layer.Database==null)throw new System.Exception("AB B layer registration failed | "+name);
+   layer.Color=old.Color;
+   layer.LinetypeObjectId=old.LinetypeObjectId;
+   layer.LineWeight=old.LineWeight;
+   layer.IsPlottable=old.IsPlottable;
+   layer.Transparency=old.Transparency;
+   layer.IsOff=old.IsOff;
+   layer.Description=old.Description;
    if(!old.PlotStyleNameId.IsNull)layer.PlotStyleNameId=old.PlotStyleNameId;
-   var id=lt.Add(layer);tr.AddNewlyCreatedDBObject(layer,true);
    layer.IsFrozen=old.IsFrozen;layer.IsLocked=old.IsLocked;
+   // Do not silently ignore opacity or plotting properties to pass preflight.
+   if(!layer.Transparency.Equals(old.Transparency)||layer.LinetypeObjectId!=old.LinetypeObjectId||
+      layer.LineWeight!=old.LineWeight||layer.IsPlottable!=old.IsPlottable||
+      layer.IsOff!=old.IsOff||layer.IsFrozen!=old.IsFrozen||layer.IsLocked!=old.IsLocked)
+    throw new System.Exception("AB B layer property copy mismatch | "+name);
    return id;
   }
   static void CopyNativeABViewportOverrides(LayerTableRecord old,LayerTableRecord layer,ObjectId vp){
@@ -352,7 +367,7 @@ namespace CadSheetExport {
       if(!g.Layers.TryGetValue(oldId,out layerId)){layerId=NativeABLayer(db,tr,oldId,i+1);g.Layers.Add(oldId,layerId);}
       e.LayerId=layerId;g.Order.Add(id);
      }
-     say("AB B DIRECT MODEL "+(i+1)+"/"+parts.Count+" | "+g.Name+" | entities="+g.Order.Count+" | layers="+g.Layers.Count);
+     say("AB B DIRECT MODEL "+(i+1)+"/"+parts.Count+" | "+g.Name+" | entities="+g.Order.Count+" | layers="+g.Layers.Count+" | registered layer properties verified");
     }
     if(owners.Count!=0)throw new System.Exception("Unmatched Model B wrapper");
     var desired=groups.SelectMany(g=>g.Order).ToArray();
