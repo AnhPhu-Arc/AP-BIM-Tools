@@ -266,22 +266,42 @@ namespace CadSheetExport {
    });
    say("AB B ORIGINAL ANNOTATION CLONE VERIFIED | dims="+dims.Count+" | text="+texts.Count);
   }
-  static void VerifyNativeABMergedDimPositions(Database db,Dictionary<string,NativeABPlacement> expected,Action<string> say){
+  static List<Entity> NativeABReachableAnnotations(Transaction tr,BlockTableRecord root){
+   var seen=new HashSet<ObjectId>();var todo=new Stack<ObjectId>(root.Cast<ObjectId>());
+   var list=new List<Entity>();
+   while(todo.Count>0){
+    var id=todo.Pop();if(id.IsErased||!seen.Add(id))continue;
+    var e=EditEntity(tr,id,OpenMode.ForRead);if(e==null)continue;
+    if(e is Dimension||e is DBText||e is MText)list.Add(e);
+    else if(e is BlockReference br){
+     var b=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
+     if(!b.IsFromExternalReference&&!b.IsFromOverlayReference&&!b.IsDependent)
+      foreach(ObjectId child in b)todo.Push(child);
+    }
+   }
+   return list;
+  }
+  static void VerifyNativeABMergedDimPositions(Database db,Dictionary<string,NativeABPlacement> expected,Action<string> say,Dictionary<string,NativeABTextMark> expectedTexts=null){
    InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
-    int count=0;
-    foreach(ObjectId id in ms){
-     if(id.IsErased)continue;
-     var d=EditEntity(tr,id,OpenMode.ForRead) as Dimension;
-     if(d==null)continue;
-     NativeABPlacement state;
-     if(!expected.TryGetValue(d.Handle.ToString(),out state))throw new System.Exception("AB B unexpected direct DIM on reopen | "+d.Handle);
-     AssertNativeABPlacement(d,tr,state,"merged DWG reopen");count++;
-     if(count%2000==0)say("AB B DIM POSITION REOPEN | "+count+"/"+expected.Count);
+    int count=0,textCount=0;
+    foreach(var e in NativeABReachableAnnotations(tr,ms)){
+     if(e is Dimension d){
+      NativeABPlacement state;
+      if(!expected.TryGetValue(d.Handle.ToString(),out state))throw new System.Exception("AB B unexpected DIM on reopen | "+d.Handle);
+      AssertNativeABPlacement(d,tr,state,"merged DWG reopen");count++;
+      if(count%2000==0)say("AB B DIM POSITION REOPEN | "+count+"/"+expected.Count);
+     }else if(expectedTexts!=null){
+      NativeABTextMark mark;
+      if(!expectedTexts.TryGetValue(e.Handle.ToString(),out mark)||!NativeABTextMatches(mark,NativeABTextAnchor(e)))
+       throw new System.Exception("AB B persisted TEXT anchor mismatch | "+e.Handle);
+      textCount++;
+     }
     }
-    if(count!=expected.Count)throw new System.Exception("AB B merged DIM count mismatch | "+count+"/"+expected.Count);
-    say("AB B DIM POSITION REOPEN OK | count="+count);
+    if(count!=expected.Count||expectedTexts!=null&&textCount!=expectedTexts.Count)
+     throw new System.Exception("AB B merged annotation count mismatch | dims="+count+"/"+expected.Count+" | text="+textCount);
+    say("AB B ANNOTATION POSITION REOPEN OK | dims="+count+" | text="+textCount);
    }});
   }
   // A/B-specific expansion: do not use Model C's DIM projection transform.
@@ -791,7 +811,7 @@ namespace CadSheetExport {
    if(a.IsTransparencyOverridden)b.Transparency=a.Transparency;
    if(a.IsPlotStyleOverridden)b.PlotStyleNameId=a.PlotStyleNameId;
   }
-  static List<NativeABGroup> ExpandNativeLayoutMerge(Database db,List<LayerAndLayout> parts,Action<string> say,Dictionary<string,NativeABPlacement> expectedDims){
+  static List<NativeABGroup> ExpandNativeLayoutMerge(Database db,List<LayerAndLayout> parts,Action<string> say,Dictionary<string,NativeABPlacement> expectedDims,Dictionary<string,NativeABTextMark> expectedTexts){
    var groups=new List<NativeABGroup>();
    // Expand after all layout tabs are created, BEFORE the sole viewport
    // activation pass. Preserve each sheet's layer ownership and draw order.
@@ -816,11 +836,16 @@ namespace CadSheetExport {
       ObjectId layerId,oldId=e.LayerId;
       if(!g.Layers.TryGetValue(oldId,out layerId)){layerId=NativeABLayer(db,tr,oldId,i+1);g.Layers.Add(oldId,layerId);}
       e.LayerId=layerId;g.Order.Add(id);
-      if(e is Dimension dim)expectedDims.Add(dim.Handle.ToString(),CaptureNativeABPlacement(dim,tr));
+
      }
      say("AB B DIRECT MODEL "+(i+1)+"/"+parts.Count+" | "+g.Name+" | entities="+g.Order.Count+" | layers="+g.Layers.Count+" | registered layer properties verified");
     }
     if(owners.Count!=0)throw new System.Exception("Unmatched Model B wrapper");
+    foreach(var e in NativeABReachableAnnotations(tr,ms)){
+     if(e is Dimension d)expectedDims.Add(d.Handle.ToString(),CaptureNativeABPlacement(d,tr));
+     else expectedTexts.Add(e.Handle.ToString(),NativeABTextAnchor(e));
+    }
+    say("AB B ANNOTATION SNAPSHOT | dims="+expectedDims.Count+" | text="+expectedTexts.Count);
     say("AB B EXPANSION COMMIT BEGIN | entities="+groups.Sum(g=>g.Order.Count));
     tr.Commit();
    }});
@@ -980,11 +1005,16 @@ namespace CadSheetExport {
        if(manual){d.TextPosition=p+dir*300+perp*600;d.UsingDefaultTextPosition=false;d.RecomputeDimensionBlock(true);}
        PreserveNativeABDim(d,tr,new EditStats());
       }
-      var br=new BlockReference(new Point3d(8500000,-4300000,0),defId);
+      var text=new DBText();def.AppendEntity(text);tr.AddNewlyCreatedDBObject(text,true);
+     text.TextString="650";text.Height=125;text.Justify=AttachmentPoint.MiddleCenter;
+     text.AlignmentPoint=new Point3d(1800,2700,0);text.AdjustAlignment(db);
+     var mt=new MText{Contents="300",TextHeight=125,Location=new Point3d(1900,2800,0)};def.AppendEntity(mt);tr.AddNewlyCreatedDBObject(mt,true);
+     var br=new BlockReference(new Point3d(8500000,-4300000,0),defId);
       ms.AppendEntity(br);tr.AddNewlyCreatedDBObject(br,true);
       foreach(var id in ExpandNativeABBlock(db,tr,ms,br,new EditStats(),true,say)){
-       var d=(Dimension)tr.GetObject(id,OpenMode.ForRead);
-       expected.Add(d.Handle.ToString(),CaptureNativeABPlacement(d,tr));
+       var e=(Entity)tr.GetObject(id,OpenMode.ForRead);
+       if(e is Dimension d)expected.Add(d.Handle.ToString(),CaptureNativeABPlacement(d,tr));
+       else if(NativeABTextAnchor(e)==null)throw new System.Exception("AB B fixture text lost");
       }
       if(expected.Count!=4)throw new System.Exception("AB B placement fixture count mismatch");
       tr.Commit();
