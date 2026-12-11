@@ -10,17 +10,20 @@ $cs=One $cs '</Project>' ('<ItemGroup><Compile Include="..\Cad\EditableLayouts.c
 [IO.File]::WriteAllText($core,$cs,$utf8)
 $p=Join-Path $CadExportRoot 'Cad\Processor.cs'
 $s=[IO.File]::ReadAllText($p,$utf8)
-$s=One $s 's.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);' 'if(!j.Model&&j.Combine)s.FinalDwg=PrepareIsolatedNativeABSheet(final,s.Layout,v,Say);else{s.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);if(!j.Model)PrepareEditableLayoutFile(s.FinalDwg,s.Layout,v,Say);}'
+$s=One $s 's.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);' 'if(!j.Model&&j.Combine)s.FinalDwg=PrepareFastNativeABSheet(final,s.Layout,v,Say);else{s.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);if(!j.Model)PrepareEditableLayoutFile(s.FinalDwg,s.Layout,v,Say);}'
 $s=One $s 'expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));InDb(target,()=>LayoutManager.Current.CurrentLayout="Model");' 'ExpandNativeLayoutMerge(target,parts,say);expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));InDb(target,()=>LayoutManager.Current.CurrentLayout="Model");'
 $s=One $s '    var job=Job.Read(plan);' @'
     if(string.Equals(Environment.GetEnvironmentVariable("CSE_AB_PREPARE_PLAN"),plan,StringComparison.OrdinalIgnoreCase)){
      File.WriteAllText(state,"PROCESSING");
-     RunNativeABSheetPlan(plan,say);
+     if(string.Equals(Environment.GetEnvironmentVariable("CSE_AB_SESSION_PLAN"),plan,StringComparison.OrdinalIgnoreCase))RunNativeABSession(plan,say);
+     else RunNativeABSheetPlan(plan,say);
      File.WriteAllText(state,"SUCCESS | AB SHEET PREPARED");
      return;
     }
     var job=Job.Read(plan);
 '@
+$s=One $s 'string merged=Path.Combine(stage,"M.dwg");' 'if(!j.Model)CloseNativeABSession();string merged=Path.Combine(stage,"M.dwg");'
+$s=One $s 'finally{if(publishGate!=null)publishGate.Dispose();}' 'finally{try{if(publishGate!=null)publishGate.Dispose();}finally{CloseNativeABSession();}}'
 [IO.File]::WriteAllText($p,$s,$utf8)
 $m=Join-Path $CadExportRoot 'Cad\ModelMerge.cs'
 $s=[IO.File]::ReadAllText($m,$utf8)
@@ -29,7 +32,7 @@ $b=$s.IndexOf('  static bool IsTop2D(', $a)
 if($a -lt 0 -or $b -le $a){throw 'Layout isolation source anchor missing'}
 $s=$s.Substring(0,$a)+'  static void VerifyModelIsolation(Database db){VerifyNativeLayoutIsolation(db);}'+[Environment]::NewLine+$s.Substring($b)
 $s=One $s 'Normalize(aDwg,layoutTests[0].Layout,DwgVersion.AC1032);' 'Normalize(aDwg,layoutTests[0].Layout,DwgVersion.AC1032);PrepareEditableLayoutFile(aDwg,layoutTests[0].Layout,DwgVersion.AC1032,report);NativeABDimProbe(report);'
-$s=One $s 'if(mode=="B"||mode=="ALL"){CheckPersistedViewportFlagsParser();' 'if(mode=="B"||mode=="ALL"){if(mode=="B"){NativeABDimProbe(report);string isolated=Path.Combine(folder,"Bisolation.dwg");File.Copy(layoutTests[0].FinalDwg,isolated);PrepareIsolatedNativeABSheet(isolated,layoutTests[0].Layout,DwgVersion.AC1032,report,true);report("PASS: B isolated sheet worker recovered from controlled child exit");}CheckPersistedViewportFlagsParser();'
+$s=One $s 'if(mode=="B"||mode=="ALL"){CheckPersistedViewportFlagsParser();' 'if(mode=="B"||mode=="ALL"){if(mode=="B"){NativeABDimProbe(report);string isolated=Path.Combine(folder,"Bisolation.dwg");File.Copy(layoutTests[0].FinalDwg,isolated);PrepareIsolatedNativeABSheet(isolated,layoutTests[0].Layout,DwgVersion.AC1032,report,true);report("PASS: B isolated sheet worker recovered from controlled child exit");string fast1=Path.Combine(folder,"Bfast1.dwg"),fast2=Path.Combine(folder,"Bfast2.dwg"),fast3=Path.Combine(folder,"Bfast3.dwg");File.Copy(layoutTests[0].FinalDwg,fast1);File.Copy(layoutTests[0].FinalDwg,fast2);File.Copy(layoutTests[0].FinalDwg,fast3);try{PrepareFastNativeABSheet(fast1,layoutTests[0].Layout,DwgVersion.AC1032,report);PrepareFastNativeABSheet(fast2,layoutTests[0].Layout,DwgVersion.AC1032,report);PrepareFastNativeABSheet(fast3,layoutTests[0].Layout,DwgVersion.AC1032,report,true);report("PASS: B reusable worker sequence and isolated recovery");}finally{CloseNativeABSession();}}CheckPersistedViewportFlagsParser();'
 # The real B preflight uses the unchanged Merge/Layout lifecycle and now
 # verifies direct entity isolation after reopen instead of wrapper extents.
 [IO.File]::WriteAllText($m,$s,$utf8)
@@ -48,4 +51,4 @@ const string safeMarker="AB SAFE SOURCE | ";
     const string marker="EDITABLE NATIVE RETAINED | ";
 '@
 [IO.File]::WriteAllText($c,$s,$utf8)
-Write-Host 'V2.7.15 A/B: native editable model, preserve layout/viewport scale, preserve native DIM style and text gap; isolate B sheet preparation and verify per-sheet layer isolation.'
+Write-Host 'V2.7.15 A/B: native editable model, preserve layout/viewport scale, preserve native DIM style and text gap; reuse bounded B sheet worker with isolated recovery and verify per-sheet layer isolation.'
