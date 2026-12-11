@@ -80,7 +80,39 @@ foreach($n in 'acmgd.dll','accoremgd.dll','acdbmgd.dll'){[void](Need (Join-Path 
 # SSO TLB is part of Autodesk ObjectARX. First try a data-only extraction.
 $sdkDir=Join-Path $work 'ObjectARX';New-Item -ItemType Directory $sdkDir -Force|Out-Null
 $sdk=Join-Path $work 'objectarx2021.exe'
-Invoke-WebRequest -UseBasicParsing -Uri 'https://download.autodesk.com/esd/objectarx/2021/objectarx_for_autocad_2021_win_64bit_dlm.sfx.exe' -OutFile $sdk
+# The official Autodesk CDN can terminate long TLS transfers. Retry with
+# curl and a partial file, never pass an incomplete download to 7-Zip.
+$sdkUri='https://download.autodesk.com/esd/objectarx/2021/objectarx_for_autocad_2021_win_64bit_dlm.sfx.exe'
+$partial=$sdk+'.partial'
+$downloaded=$false
+$curl=Get-Command curl.exe -ErrorAction SilentlyContinue
+for($attempt=1;$attempt -le 4;$attempt++){
+ if(Test-Path -LiteralPath $partial){Remove-Item -LiteralPath $partial -Force}
+ try{
+  Write-Host "Official ObjectARX SDK download attempt $attempt/4"
+  if($curl -and $attempt -le 3){
+   & $curl.Source --fail --location --silent --show-error --connect-timeout 30 --max-time 420 --retry 2 --retry-delay 5 --retry-all-errors --output $partial $sdkUri
+   if($LASTEXITCODE -ne 0){throw "curl SDK transfer failed (exit $LASTEXITCODE)"}
+  }else{
+   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+   Invoke-WebRequest -UseBasicParsing -Uri $sdkUri -OutFile $partial -TimeoutSec 420
+  }
+  if(!(Test-Path -LiteralPath $partial)){throw 'SDK transfer did not produce a file'}
+  $f=Get-Item -LiteralPath $partial
+  if($f.Length -lt 1048576){throw "SDK response is unexpectedly small ($($f.Length) bytes)"}
+  $stream=[IO.File]::OpenRead($partial)
+  try{if($stream.ReadByte() -ne 77 -or $stream.ReadByte() -ne 90){throw 'SDK response is not a Windows executable'}}finally{$stream.Dispose()}
+  Move-Item -LiteralPath $partial -Destination $sdk -Force
+  Write-Host "Official SDK downloaded: $($f.Length) bytes"
+  $downloaded=$true
+  break
+ }catch{
+  Write-Warning "SDK download attempt ${attempt}: $($_.Exception.Message)"
+  if(Test-Path -LiteralPath $partial){Remove-Item -LiteralPath $partial -Force}
+  if($attempt -lt 4){Start-Sleep -Seconds (5*$attempt)}
+ }
+}
+if(!$downloaded){throw 'Official Autodesk ObjectARX SDK download failed after bounded retries; no installer can be qualified.'}
 & 7z.exe x -t7z -y ("-o"+$sdkDir) $sdk
 $tlb=Find-Ref $sdkDir 'AcSmComponents24.tlb'
 if(!$tlb){
