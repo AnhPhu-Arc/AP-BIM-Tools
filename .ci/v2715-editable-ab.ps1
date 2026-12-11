@@ -24,4 +24,19 @@ $s=One $s 'if(mode=="B"||mode=="ALL"){CheckPersistedViewportFlagsParser();' 'if(
 # The real B preflight uses the unchanged Merge/Layout lifecycle and now
 # verifies direct entity isolation after reopen instead of wrapper extents.
 [IO.File]::WriteAllText($m,$s,$utf8)
+# Successful A/B exports may retain original blocks or skip optional conversion
+# for specific sheets. Surface that fact before the normal work-folder cleanup.
+$c=Join-Path $CadExportRoot 'Revit\Command.cs'
+$s=[IO.File]::ReadAllText($c,$utf8)
+$s=One $s 'const string marker="EDITABLE NATIVE RETAINED | ";' @'
+const string safeMarker="AB SAFE SOURCE | ";
+    var safe=File.ReadLines(path).Where(x=>x.Contains(safeMarker)).Select(x=>x.Substring(x.IndexOf(safeMarker,StringComparison.Ordinal)+safeMarker.Length)).Distinct().ToList();
+    if(safe.Count>0){
+     string sampleSafe=string.Join(Environment.NewLine,safe.Take(12));
+     if(safe.Count>12)sampleSafe+=Environment.NewLine+"... và "+(safe.Count-12)+" Sheet khác.";
+     WF.MessageBox.Show(this,"Xuất CAD hoàn tất. "+safe.Count+" Sheet sử dụng chế độ bảo toàn DWG: một số Block được giữ nguyên hoặc bỏ qua chuyển đổi chỉnh sửa trực tiếp. Không xóa hình học để vượt lỗi. Kiểm tra các Sheet sau trước khi phát hành."+Environment.NewLine+Environment.NewLine+sampleSafe,"AP CAD Export – bảo toàn bản vẽ",WF.MessageBoxButtons.OK,WF.MessageBoxIcon.Information);
+    }
+    const string marker="EDITABLE NATIVE RETAINED | ";
+'@
+[IO.File]::WriteAllText($c,$s,$utf8)
 Write-Host 'V2.7.15 A/B: native editable model, preserve layout/viewport scale, reuse paper DIM normalization and verify per-sheet layer isolation.'
