@@ -77,6 +77,11 @@ $engine=@'
     System.Diagnostics.DataReceivedEventHandler receive=(sender,e)=>{if(e.Data!=null)lock(gate){try{File.AppendAllText(console,e.Data+Environment.NewLine);}catch(IOException){}}};
     child.OutputDataReceived+=receive;child.ErrorDataReceived+=receive;child.BeginOutputReadLine();child.BeginErrorReadLine();
     var clock=System.Diagnostics.Stopwatch.StartNew();long lastLength=0;var lastProgress=clock.Elapsed;TimeSpan? done=null;
+    // Native CAD sort, layout activation, DWG/DXF writes can spend minutes
+    // inside unmanaged code without a managed log callback. CPU activity is
+    // evidence of liveness, not proof of forward progress: bound both.
+    TimeSpan lastCpu=TimeSpan.Zero,lastCpuActive=clock.Elapsed,lastCpuPoll=TimeSpan.Zero,lastCpuReport=TimeSpan.Zero;
+    try{lastCpu=child.TotalProcessorTime;}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
     try{
      while(!child.WaitForExit(250)){
       string status="";try{if(File.Exists(state))status=File.ReadAllText(state);}catch(IOException){}
@@ -87,15 +92,42 @@ $engine=@'
       if(status.StartsWith("SUCCESS |",StringComparison.Ordinal)||status.StartsWith("FAILED",StringComparison.Ordinal)){
        if(!done.HasValue)done=clock.Elapsed;
        if(clock.Elapsed-done.Value>TimeSpan.FromSeconds(5)){child.Kill();child.WaitForExit(10000);break;}
-      }else if(clock.Elapsed-lastProgress>TimeSpan.FromMinutes(2))throw new System.Exception("Active Layout worker stalled: "+folder);
+      }else{
+       if(clock.Elapsed-lastCpuPoll>=TimeSpan.FromSeconds(2)){
+        lastCpuPoll=clock.Elapsed;
+        try{
+         child.Refresh();var cpu=child.TotalProcessorTime;
+         if(cpu-lastCpu>=TimeSpan.FromMilliseconds(100)){
+          lastCpuActive=clock.Elapsed;
+          if(clock.Elapsed-lastCpuReport>=TimeSpan.FromSeconds(15)&&clock.Elapsed-lastProgress>=TimeSpan.FromSeconds(15)){
+           lastCpuReport=clock.Elapsed;
+           say("ACTIVE LAYOUT BUSY | child CPU="+cpu.TotalSeconds.ToString("F1",System.Globalization.CultureInfo.InvariantCulture)+" s | no trace update="+(int)(clock.Elapsed-lastProgress).TotalSeconds+" s | "+folder);
+          }
+         }
+         lastCpu=cpu;
+        }catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
+       }
+       bool silent=clock.Elapsed-lastProgress>TimeSpan.FromMinutes(2);
+       bool inactive=clock.Elapsed-lastCpuActive>TimeSpan.FromMinutes(2);
+       bool stageLimit=clock.Elapsed-lastProgress>TimeSpan.FromMinutes(30);
+       bool jobLimit=clock.Elapsed>TimeSpan.FromMinutes(110);
+       if((silent&&inactive)||stageLimit||jobLimit){
+        string tail="";try{if(File.Exists(trace))tail=File.ReadLines(trace).LastOrDefault()??"";}catch(IOException){}
+        say("ACTIVE LAYOUT WATCHDOG | silent="+silent+" | inactive="+inactive+" | stageLimit="+stageLimit+" | jobLimit="+jobLimit+" | last="+tail);
+        throw new System.Exception("Active Layout worker stalled or exceeded safety limit | last="+tail+" | Recovery: "+folder);
+       }
+      }
      }
     }finally{if(!child.HasExited){try{child.Kill();child.WaitForExit(10000);}catch(System.Exception){}}}
    }
    string result=File.Exists(state)?File.ReadAllText(state):"FAILED | no active worker result";
    if(!result.StartsWith("SUCCESS |",StringComparison.Ordinal)||!File.Exists(path))throw new System.Exception("Active Layout merge: "+result+" | "+folder);
    // Reopen in the original worker only after the editor process has exited.
+   say("ACTIVE LAYOUT PARENT REOPEN BEGIN | "+path);
    using(var verify=Open(path)){
+    say("ACTIVE LAYOUT PARENT ISOLATION BEGIN");
     VerifyModelIsolation(verify);
+    say("ACTIVE LAYOUT PARENT ISOLATION OK");
     var names=Layouts(verify,true);
     if(names.Count!=sheets.Count||sheets.Any(s=>!names.Contains(s.Layout,StringComparer.OrdinalIgnoreCase)))throw new System.Exception("Active Layout output count mismatch.");
    }
