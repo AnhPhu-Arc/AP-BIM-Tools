@@ -32,7 +32,7 @@ namespace CadSheetExport {
     };
    }
   }
-  static void AssertNativeABDim(Dimension d,Transaction tr,NativeABDimState before,bool tickChanged){
+  static NativeABDimState AssertNativeABDim(Dimension d,Transaction tr,NativeABDimState before,bool tickChanged){
    var after=CaptureNativeABDim(d,tr);
    if(before.Values.Where((v,i)=>!DimNear(v,after.Values[i])).Any()||
       before.Raw.HasValue&&(!after.Raw.HasValue||!DimNear(before.Raw.Value,after.Raw.Value))||
@@ -46,6 +46,7 @@ namespace CadSheetExport {
     throw new System.Exception("AB original arrow size changed | "+d.Handle);
    if(before.Glyph>0&&after.Glyph>0&&!DimNear(before.Glyph,after.Glyph))
     throw new System.Exception("AB original DIM glyph height changed | "+d.Handle+" | "+DimNum(before.Glyph)+" -> "+DimNum(after.Glyph));
+   return after;
   }
   static bool NativeABNeedsBoldTick(Dimension d,Transaction tr){
    if(!(d is RotatedDimension||d is AlignedDimension))return false;
@@ -55,7 +56,7 @@ namespace CadSheetExport {
     return IsTickArrow(data.Dimsah?data.Dimblk1:data.Dimblk,tr)||IsTickArrow(data.Dimsah?data.Dimblk2:data.Dimblk,tr);
    }
   }
-  static void PreserveNativeABDim(Dimension d,Transaction tr,EditStats stats){
+  static NativeABDimState PreserveNativeABDim(Dimension d,Transaction tr,EditStats stats){
    var before=CaptureNativeABDim(d,tr);
    bool changed=NativeABNeedsBoldTick(d,tr);
    // Native A/B dimension variables share the original scale. A relative
@@ -75,8 +76,9 @@ namespace CadSheetExport {
    }
    // Only the explicitly approved text gap and tick may differ.
    before.Values[6]=gap;
-   AssertNativeABDim(d,tr,before,changed);
+   var verified=changed||gapChanged?AssertNativeABDim(d,tr,before,changed):before;
    stats.DimNormalized++;
+   return verified;
   }
   static List<Dimension> NativeABReachableDims(Transaction tr,params BlockTableRecord[] roots){
    var visited=new HashSet<ObjectId>();
@@ -244,29 +246,35 @@ namespace CadSheetExport {
      NativeABAssertInventory(expected,NativeABHandles(ms.Cast<ObjectId>(),tr),"before save model");
      if(preserveBlocks)NativeABAssertInventory(original.Model,expected,"safe retry original model");
      if(stats.Order.Count>0){
-      var order=(DrawOrderTable)tr.GetObject(ms.DrawOrderTableId,OpenMode.ForWrite);
-      order.SetRelativeDrawOrder(new ObjectIdCollection(stats.Order.ToArray()));
+      var order=(DrawOrderTable)tr.GetObject(ms.DrawOrderTableId,OpenMode.ForRead);
+      var groups=new List<List<ObjectId>>{stats.Order};
+      if(FindOrderMismatches(order.GetFullDrawOrder(0),groups).Count!=0){
+       order.UpgradeOpen();
+       order.SetRelativeDrawOrder(new ObjectIdCollection(stats.Order.ToArray()));
+       if(FindOrderMismatches(order.GetFullDrawOrder(0),groups).Count!=0)
+        throw new System.Exception("AB relative draw order repair failed | "+layoutName);
+      }
      }
      // Include dimensions inside retained source blocks, not just direct
      // Model/Paper entities. Do not edit external Xrefs or global styles.
      foreach(var d in NativeABReachableDims(tr,ms,paper)){
-      PreserveNativeABDim(d,tr,stats);
-      dimStates.Add(d.Handle.ToString(),CaptureNativeABDim(d,tr));
+      dimStates.Add(d.Handle.ToString(),PreserveNativeABDim(d,tr,stats));
      }
      NativeABAssertInventory(original.Paper,NativeABHandles(paper.Cast<ObjectId>(),tr),"before save paper");
      tr.Commit();
     }});
     db.SaveAs(temp,version);
    }
-   var reopened=NativeABReadInventory(temp,layoutName);
-   NativeABAssertInventory(expected,reopened.Model,"reopen model");
-   NativeABAssertInventory(original.Paper,reopened.Paper,"reopen paper");
+   // Verify inventory and DIM in the same independently reopened database.
+   // No reduction in the checks, only one fewer native DWG read.
    using(var check=Open(temp))using(var tr=check.TransactionManager.StartTransaction()){
     var bt=(BlockTable)tr.GetObject(check.BlockTableId,OpenMode.ForRead);
     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
     var ld=(DBDictionary)tr.GetObject(check.LayoutDictionaryId,OpenMode.ForRead);
     var layout=(Layout)tr.GetObject(ld.GetAt(layoutName),OpenMode.ForRead);
     var paper=(BlockTableRecord)tr.GetObject(layout.BlockTableRecordId,OpenMode.ForRead);
+    NativeABAssertInventory(expected,NativeABHandles(ms.Cast<ObjectId>(),tr),"reopen model");
+    NativeABAssertInventory(original.Paper,NativeABHandles(paper.Cast<ObjectId>(),tr),"reopen paper");
     int checkedDims=0;
     foreach(var d in NativeABReachableDims(tr,ms,paper)){
      NativeABDimState state;
@@ -314,6 +322,132 @@ namespace CadSheetExport {
    NativeABAssertInventory(original.Model,verified.Model,"original fallback model");
    NativeABAssertInventory(original.Paper,verified.Paper,"original fallback paper");
    say("AB SAFE SOURCE | "+layoutName+" | packed normalized DWG kept unchanged; optional editable conversion skipped");
+  }
+  // Fast B path: a bounded session amortizes Core Console startup, but
+  // each request uses a fresh side database and an independent candidate.
+  // On any failure, retire the whole process before the existing isolated
+  // three-attempt recovery. No parallel native API calls in one database.
+#if CSE_CORE
+  sealed class NativeABSession:IDisposable {
+   public string Root,Plan,Trace;
+   public System.Diagnostics.Process Child;
+   public int Count;
+   public readonly object Gate=new object();
+   public NativeABSession(string dir,Action<string> say){
+    Root=Directory.CreateDirectory(Path.Combine(dir,"BF"+Guid.NewGuid().ToString("N").Substring(0,8))).FullName;
+    Plan=Path.Combine(Root,"session.txt");Trace=Path.Combine(Root,"active_merge.log");
+    string boot=Path.Combine(Root,"BOOT.dwg"),script=Path.Combine(Root,"run.scr"),console=Path.Combine(Root,"console.log");
+    string exe=System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+    if(!Path.GetFileName(exe).Equals("accoreconsole.exe",StringComparison.OrdinalIgnoreCase))throw new System.Exception("Fast B worker requires Core Console");
+    string appRoot=Directory.GetParent(Directory.GetParent(Path.GetDirectoryName(typeof(Processor).Assembly.Location)).FullName).FullName;
+    if(!Directory.Exists(Path.Combine(appRoot,"AP.CSE.Headless.bundle")))throw new System.Exception("Fast B AppBundle missing");
+    using(var db=new Database(true,true))db.SaveAs(boot,DwgVersion.AC1032);
+    File.WriteAllText(Plan,"AB_SESSION_V1");
+    File.WriteAllText(script,"CSEHEADLESS\r\n_.QUIT\r\n_Y\r\n",System.Text.Encoding.ASCII);
+    var psi=new System.Diagnostics.ProcessStartInfo(exe,"/i \""+boot+"\" /al \""+appRoot+"\" /s \""+script+"\""){
+     UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(exe),CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,
+     StandardOutputEncoding=System.Text.Encoding.Unicode,StandardErrorEncoding=System.Text.Encoding.Unicode};
+    psi.EnvironmentVariables["CSE_JOB"]=Plan;psi.EnvironmentVariables["CSE_ACTIVE_LAYOUT_PLAN"]=Plan;
+    psi.EnvironmentVariables["CSE_AB_PREPARE_PLAN"]=Plan;psi.EnvironmentVariables["CSE_AB_SESSION_PLAN"]=Plan;
+    psi.EnvironmentVariables["CSE_ACTIVE_PARENT_PID"]=System.Diagnostics.Process.GetCurrentProcess().Id.ToString();
+    Child=System.Diagnostics.Process.Start(psi);
+    if(Child==null)throw new System.Exception("Cannot start fast B worker");
+    try{
+     System.Diagnostics.DataReceivedEventHandler receive=(sender,e)=>{if(e.Data!=null)lock(Gate){try{File.AppendAllText(console,e.Data+Environment.NewLine);}catch(IOException){}}};
+     Child.OutputDataReceived+=receive;Child.ErrorDataReceived+=receive;Child.BeginOutputReadLine();Child.BeginErrorReadLine();
+     say("AB B FAST SESSION START | "+Root);
+    }catch{Dispose();throw;}
+   }
+   public bool Reusable(string dir){
+    if(Child==null||Child.HasExited||Count>=16||!string.Equals(Path.GetDirectoryName(Root),dir,StringComparison.OrdinalIgnoreCase))return false;
+    Child.Refresh();return Child.PrivateMemorySize64<1536L*1024*1024;
+   }
+   public bool Prepare(string path,string layout,DwgVersion version,Action<string> say,bool injectExit){
+    string candidate=Path.Combine(Path.GetDirectoryName(path),"BF"+Guid.NewGuid().ToString("N").Substring(0,10)+".dwg");
+    string request=Path.Combine(Root,"request.txt"),plan=Path.Combine(Root,"sheet"+(++Count).ToString("D3")+".txt");
+    string result=plan+".result",localLog=plan+".log";
+    bool keep=false;
+    try{
+     File.WriteAllLines(plan,new[]{Path.GetFullPath(path),candidate,layout,version.ToString(),"0",injectExit?"EXIT_TEST":"NORMAL"});
+     File.WriteAllText(request+".tmp",plan);File.Move(request+".tmp",request);
+     var clock=System.Diagnostics.Stopwatch.StartNew();var last=TimeSpan.Zero;
+     while(!Child.HasExited&&clock.Elapsed<TimeSpan.FromMinutes(10)&&!File.Exists(result)){
+      if(clock.Elapsed-last>=TimeSpan.FromSeconds(15)){
+       last=clock.Elapsed;say("AB B FAST SESSION BUSY | "+layout+" | "+(int)clock.Elapsed.TotalSeconds+"s");
+      }
+      System.Threading.Thread.Sleep(100);
+     }
+     if(File.Exists(localLog)){
+      foreach(var line in File.ReadLines(localLog).Where(x=>x.Contains("AB SAFE SOURCE | ")||x.Contains("AB EDITABLE SOURCE | ")||x.Contains("AB DIM REOPEN VERIFIED | ")))say(line);
+     }
+     if(!File.Exists(result)||!File.ReadAllText(result).StartsWith("SUCCESS |",StringComparison.Ordinal)||!File.Exists(candidate)){
+      say("AB B FAST SESSION REJECTED | "+layout+" | "+Root);
+      return false;
+     }
+     // Candidate was independently verified and all its CAD handles closed.
+     // Leave replacement outside any native-error recovery catch.
+     File.Replace(candidate,path,null);keep=true;
+     say("AB B FAST SESSION PASS | "+layout+" | session sheets="+Count+" | ms="+clock.ElapsedMilliseconds);
+     return true;
+    }finally{
+     if(!keep&&File.Exists(candidate)){
+      // A timed-out worker may still be writing. Stop before cleanup.
+      Dispose();File.Delete(candidate);
+     }
+    }
+   }
+   public void Dispose(){
+    var p=Child;Child=null;if(p==null)return;
+    try{
+     if(!p.HasExited){
+      File.WriteAllText(Path.Combine(Root,"stop.txt"),"STOP");
+      if(!p.WaitForExit(2000)){p.Kill();if(!p.WaitForExit(10000))throw new System.Exception("Cannot stop B session | "+Root);}
+     }
+    }finally{p.Dispose();}
+   }
+  }
+  static NativeABSession nativeABSession;
+#endif
+  static void CloseNativeABSession(){
+#if CSE_CORE
+   var session=nativeABSession;nativeABSession=null;if(session!=null)session.Dispose();
+#endif
+  }
+  static string PrepareFastNativeABSheet(string path,string layout,DwgVersion version,Action<string> say,bool injectExit=false){
+#if CSE_CORE
+   string dir=Path.GetDirectoryName(Path.GetFullPath(path));
+   if(nativeABSession==null||!nativeABSession.Reusable(dir)){
+    CloseNativeABSession();
+    nativeABSession=new NativeABSession(dir,say);
+   }
+   if(nativeABSession.Prepare(path,layout,version,say,injectExit))return path;
+   CloseNativeABSession();
+   say("AB B FAST RECOVERY | "+layout+" | isolated worker");
+#endif
+   return PrepareIsolatedNativeABSheet(path,layout,version,say);
+  }
+  static void RunNativeABSession(string plan,Action<string> say){
+   string dir=Path.GetDirectoryName(plan),request=Path.Combine(dir,"request.txt");
+   var idle=System.Diagnostics.Stopwatch.StartNew();int count=0;
+   while(!File.Exists(Path.Combine(dir,"stop.txt"))&&count<16&&idle.Elapsed<TimeSpan.FromMinutes(2)){
+    if(!File.Exists(request)){System.Threading.Thread.Sleep(100);continue;}
+    string item=File.ReadAllText(request);File.Delete(request);
+    if(!string.Equals(Path.GetDirectoryName(Path.GetFullPath(item)),dir,StringComparison.OrdinalIgnoreCase))
+     throw new System.Exception("Invalid B session request");
+    string result=item+".result",local=item+".log";
+    Action<string> report=t=>File.AppendAllText(local,t+Environment.NewLine);
+    try{
+     RunNativeABSheetPlan(item,report);
+     File.WriteAllText(result+".tmp","SUCCESS | AB SHEET PREPARED");File.Move(result+".tmp",result);
+     count++;idle.Restart();
+    }catch(System.Exception ex){
+     report(ex.ToString());
+     File.WriteAllText(result+".tmp","FAILED | "+ex);File.Move(result+".tmp",result);
+     // Never reuse a worker that encountered a failed native operation.
+     return;
+    }
+   }
+   say("AB B FAST SESSION COMPLETE | sheets="+count);
   }
   // Model B prepares each sheet in a disposable Core Console. A native
   // crash must not terminate the parent job or corrupt the packed source.
