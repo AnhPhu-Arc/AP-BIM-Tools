@@ -11,7 +11,14 @@ $cs=One $cs '</Project>' ('<ItemGroup><Compile Include="..\Cad\EditableLayouts.c
 $p=Join-Path $CadExportRoot 'Cad\Processor.cs'
 $s=[IO.File]::ReadAllText($p,$utf8)
 $s=One $s 's.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);' 'if(!j.Model&&j.Combine)s.FinalDwg=PrepareFastNativeABSheet(final,s.Layout,v,Say);else{s.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);if(!j.Model)PrepareEditableLayoutFile(s.FinalDwg,s.Layout,v,Say);}'
-$s=One $s 'expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));InDb(target,()=>LayoutManager.Current.CurrentLayout="Model");' 'ExpandNativeLayoutMerge(target,parts,say);expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));InDb(target,()=>LayoutManager.Current.CurrentLayout="Model");'
+# Build native per-sheet layer groups before the first (and only) viewport pass.
+$pos=$s.IndexOf('string sheetLayout=sheets[i].Layout;')
+if($pos -lt 0){throw 'Mode B viewport activation anchor missing'}
+$loop=$s.LastIndexOf('for(int i=0;i<parts.Count;i++){',$pos)
+if($loop -lt 0){throw 'Mode B viewport loop anchor missing'}
+$s=$s.Insert($loop,('say("AB B MERGE EXPAND BEGIN");var nativeGroups=ExpandNativeLayoutMerge(target,parts,say);var nativeLayers=new HashSet<ObjectId>(nativeGroups.SelectMany(g=>g.Layers.Values));say("AB B SINGLE VIEWPORT PASS BEGIN | sheets="+parts.Count+" | layers="+nativeLayers.Count);'+[Environment]::NewLine+'   '))
+$s=One $s 'if(allFrozen.Count>0)vp.FreezeLayersInViewport(allFrozen.GetEnumerator());' 'allFrozen=NativeABCombinedFreeze(tr,vp,nativeGroups[i],nativeLayers,allFrozen.Cast<ObjectId>());if(allFrozen.Count>0)vp.FreezeLayersInViewport(allFrozen.GetEnumerator());'
+$s=One $s 'expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));InDb(target,()=>LayoutManager.Current.CurrentLayout="Model");' 'say("AB B SINGLE VIEWPORT PASS COMPLETE");expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));InDb(target,()=>LayoutManager.Current.CurrentLayout="Model");'
 $s=One $s '    var job=Job.Read(plan);' @'
     if(string.Equals(Environment.GetEnvironmentVariable("CSE_AB_PREPARE_PLAN"),plan,StringComparison.OrdinalIgnoreCase)){
      File.WriteAllText(state,"PROCESSING");
