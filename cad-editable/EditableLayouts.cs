@@ -58,13 +58,23 @@ namespace CadSheetExport {
   static void PreserveNativeABDim(Dimension d,Transaction tr,EditStats stats){
    var before=CaptureNativeABDim(d,tr);
    bool changed=NativeABNeedsBoldTick(d,tr);
-   if(changed){
+   // Native A/B dimension variables share the original scale. A relative
+   // gap therefore works without any viewport or paper-scale conversion.
+   // Negative DIMGAP is a deliberate text box; preserve its sign.
+   bool linear=d is RotatedDimension||d is AlignedDimension;
+   double height=before.Values[9]>0?before.Values[9]:before.Values[1];
+   double gap=before.Values[6];
+   if(linear&&d.DimensionText!=" "&&height>0&&!double.IsInfinity(height)&&!double.IsNaN(height))
+    gap=(gap<0?-1:1)*Math.Max(Math.Abs(gap),0.25*height);
+   bool gapChanged=!DimNear(gap,before.Values[6]);
+   if(changed||gapChanged){
     if(!d.IsWriteEnabled)d.UpgradeOpen();
-    // Preserve native tick length. ApplyBoldTick changes only arrow
-    // definition and the representation of tick size (DIMTSZ -> DIMASZ).
-    ApplyBoldTick(d,tr,d.Dimtxt);
+    if(changed)ApplyBoldTick(d,tr,d.Dimtxt);
+    if(gapChanged)d.Dimgap=gap;
     d.RecomputeDimensionBlock(true);
    }
+   // Only the explicitly approved text gap and tick may differ.
+   before.Values[6]=gap;
    AssertNativeABDim(d,tr,before,changed);
    stats.DimNormalized++;
   }
@@ -304,6 +314,110 @@ namespace CadSheetExport {
    NativeABAssertInventory(original.Model,verified.Model,"original fallback model");
    NativeABAssertInventory(original.Paper,verified.Paper,"original fallback paper");
    say("AB SAFE SOURCE | "+layoutName+" | packed normalized DWG kept unchanged; optional editable conversion skipped");
+  }
+  // Model B prepares each sheet in a disposable Core Console. A native
+  // crash must not terminate the parent job or corrupt the packed source.
+  // All attempts work on a sibling copy so relative image paths stay valid.
+  static string PrepareIsolatedNativeABSheet(string path,string layoutName,DwgVersion version,Action<string> say,bool injectExit=false){
+#if CSE_CORE
+   string exe=System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+   if(!Path.GetFileName(exe).Equals("accoreconsole.exe",StringComparison.OrdinalIgnoreCase))
+    throw new System.Exception("Mode B sheet worker requires Core Console");
+   string dir=Path.GetDirectoryName(Path.GetFullPath(path));
+   string appRoot=Directory.GetParent(Directory.GetParent(Path.GetDirectoryName(typeof(Processor).Assembly.Location)).FullName).FullName;
+   if(!Directory.Exists(Path.Combine(appRoot,"AP.CSE.Headless.bundle")))throw new System.Exception("Mode B sheet worker AppBundle missing");
+   for(int attempt=0;attempt<3;attempt++){
+    string folder=Directory.CreateDirectory(Path.Combine(dir,"BP"+Guid.NewGuid().ToString("N").Substring(0,8))).FullName;
+    string boot=Path.Combine(folder,"BOOT.dwg"),plan=Path.Combine(folder,"prepare.txt"),script=Path.Combine(folder,"run.scr");
+    string state=Path.Combine(folder,"state.txt"),trace=Path.Combine(folder,"active_merge.log"),console=Path.Combine(folder,"console.log");
+    string candidate=Path.Combine(dir,"BP"+Guid.NewGuid().ToString("N").Substring(0,10)+".dwg");
+    try{
+     using(var db=new Database(true,true))db.SaveAs(boot,DwgVersion.AC1032);
+     File.WriteAllLines(plan,new[]{Path.GetFullPath(path),candidate,layoutName,version.ToString(),attempt.ToString(),injectExit&&attempt==0?"EXIT_TEST":"NORMAL"});
+     File.WriteAllText(script,"CSEHEADLESS\r\n_.QUIT\r\n_Y\r\n",System.Text.Encoding.ASCII);
+     var psi=new System.Diagnostics.ProcessStartInfo(exe,"/i \""+boot+"\" /al \""+appRoot+"\" /s \""+script+"\""){
+      UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(exe),CreateNoWindow=true,
+      RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=System.Text.Encoding.Unicode,StandardErrorEncoding=System.Text.Encoding.Unicode};
+     psi.EnvironmentVariables["CSE_JOB"]=plan;
+     psi.EnvironmentVariables["CSE_ACTIVE_LAYOUT_PLAN"]=plan;
+     psi.EnvironmentVariables["CSE_AB_PREPARE_PLAN"]=plan;
+     psi.EnvironmentVariables["CSE_ACTIVE_PARENT_PID"]=System.Diagnostics.Process.GetCurrentProcess().Id.ToString();
+     say("AB B SHEET WORKER START | "+layoutName+" | attempt="+(attempt+1)+" | "+folder);
+     int exit=-1;bool timedOut=false;
+     using(var child=System.Diagnostics.Process.Start(psi)){
+      if(child==null)throw new System.Exception("Cannot start Mode B sheet worker");
+      var gate=new object();
+      System.Diagnostics.DataReceivedEventHandler receive=(sender,e)=>{if(e.Data!=null)lock(gate){try{File.AppendAllText(console,e.Data+Environment.NewLine);}catch(IOException){}}};
+      child.OutputDataReceived+=receive;child.ErrorDataReceived+=receive;child.BeginOutputReadLine();child.BeginErrorReadLine();
+      var clock=System.Diagnostics.Stopwatch.StartNew();var last=TimeSpan.Zero;TimeSpan? done=null;
+      try{
+       while(!child.WaitForExit(250)){
+        string status="";try{if(File.Exists(state))status=File.ReadAllText(state);}catch(IOException){}
+        if(status.StartsWith("SUCCESS |",StringComparison.Ordinal)||status.StartsWith("FAILED",StringComparison.Ordinal)){
+         if(!done.HasValue)done=clock.Elapsed;
+         if(clock.Elapsed-done.Value>TimeSpan.FromSeconds(10)){child.Kill();child.WaitForExit(10000);break;}
+        }
+        if(clock.Elapsed-last>=TimeSpan.FromSeconds(15)){
+         last=clock.Elapsed;string tail="";try{if(File.Exists(trace))tail=File.ReadLines(trace).LastOrDefault()??"";}catch(IOException){}
+         say("AB B SHEET WORKER BUSY | "+layoutName+" | "+(int)clock.Elapsed.TotalSeconds+"s | "+tail);
+        }
+        if(clock.Elapsed>TimeSpan.FromMinutes(10)){timedOut=true;break;}
+       }
+      }finally{if(!child.HasExited){try{child.Kill();child.WaitForExit(10000);}catch(System.Exception){}}}
+      if(!child.HasExited)throw new System.Exception("Cannot close Mode B sheet worker | "+folder);
+      exit=child.ExitCode;
+     }
+     string result=File.Exists(state)?File.ReadAllText(state):"NO RESULT";
+     if(File.Exists(trace)){
+      foreach(var line in File.ReadLines(trace).Where(x=>x.Contains("AB SAFE SOURCE | ")))say(line);
+     }
+     if(!timedOut&&result.StartsWith("SUCCESS |",StringComparison.Ordinal)&&File.Exists(candidate)){
+      // Child already reopened and verified the candidate. No source change
+      // occurs before this atomic replacement; publication errors propagate.
+      File.Replace(candidate,path,null);
+      if(attempt>0)say("AB SAFE SOURCE | "+layoutName+" | isolated recovery attempt "+(attempt+1)+"; original page setup retained"+(attempt==2?"; optional DIM/editable processing skipped":"; source blocks retained"));
+      say("AB B SHEET WORKER PASS | "+layoutName+" | attempt="+(attempt+1));
+      return path;
+     }
+     say("AB B SHEET WORKER FAILED | "+layoutName+" | attempt="+(attempt+1)+" | exit="+exit+" | timeout="+timedOut+" | "+result+" | "+folder);
+    }finally{if(File.Exists(candidate))File.Delete(candidate);}
+   }
+   throw new System.Exception("Model B cannot normalize sheet safely after three isolated attempts | "+layoutName+" | Recovery: "+dir);
+#else
+   throw new System.Exception("Mode B isolated preparation requires the headless worker");
+#endif
+  }
+  static void RunNativeABSheetPlan(string plan,Action<string> say){
+   var fields=File.ReadAllLines(plan);
+   if(fields.Length!=6)throw new System.Exception("Invalid Mode B sheet plan");
+   string source=fields[0],candidate=fields[1],layout=fields[2];
+   var version=(DwgVersion)Enum.Parse(typeof(DwgVersion),fields[3]);
+   int mode=int.Parse(fields[4]);if(mode<0||mode>2)throw new System.Exception("Invalid Mode B preparation mode");
+   File.Copy(source,candidate,false);
+   say("AB B NORMALIZE BEGIN | "+layout+" | fit="+(mode==0));
+   string normalized=Normalize(candidate,layout,version,say,mode==0);
+   if(!string.Equals(Path.GetFullPath(normalized),Path.GetFullPath(candidate),StringComparison.OrdinalIgnoreCase))
+    throw new System.Exception("Unexpected normalized candidate path");
+   say("AB B NORMALIZE OK | "+layout);
+   if(fields[5]=="EXIT_TEST"&&mode==0){
+    // Controlled process exit used only by the synthetic preflight fixture.
+    // Source remains unchanged and the parent must reject this candidate.
+    say("AB B TEST EXIT BEFORE EDITABLE");Environment.Exit(73);
+   }
+   if(mode==0){
+    say("AB B EDITABLE BEGIN | "+layout);
+    PrepareEditableLayoutFile(candidate,layout,version,say);
+   }else if(mode==1){
+    say("AB B SAFE EDITABLE BEGIN | "+layout);
+    string temp=Path.Combine(Path.GetDirectoryName(candidate),"BS"+Guid.NewGuid().ToString("N").Substring(0,10)+".dwg");
+    try{
+     var original=NativeABReadInventory(candidate,layout);
+     PrepareNativeABCandidate(candidate,temp,layout,version,original,true,say);
+     File.Replace(temp,candidate,null);
+    }finally{if(File.Exists(temp))File.Delete(temp);}
+   }
+   NativeABReadInventory(candidate,layout);
+   say("AB B CANDIDATE REOPEN OK | "+layout);
   }
   sealed class NativeABGroup {
    public string Name;
@@ -548,19 +662,20 @@ namespace CadSheetExport {
      foreach(double scale in new[]{1.0,10.0,20.0,25.0,50.0,100.0,200.0}){
       var d=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(1000,0,0),new Point3d(500,300,0),"<> mm",db.Dimstyle);
       ms.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
-      d.Annotative=AnnotativeStates.False;d.Dimtxt=2.5;d.Dimscale=scale;d.Dimlfac=0.5;d.Dimtsz=1.25;d.Dimexe=1;d.Dimexo=1;
+      d.Annotative=AnnotativeStates.False;d.Dimtxt=2.5;d.Dimscale=scale;d.Dimlfac=0.5;d.Dimtsz=1.25;d.Dimexe=1;d.Dimexo=1;d.Dimgap=0.05;d.Dimtad=1;
       d.RecomputeDimensionBlock(true);
       var before=CaptureNativeABDim(d,tr);
       PreserveNativeABDim(d,tr,new EditStats());
+      before.Values[6]=0.625;
       AssertNativeABDim(d,tr,before,true);
-      if(!DimNear(d.Dimscale,scale)||!DimNear(d.Dimtxt,2.5)||!DimNear(d.Dimlfac,0.5)||
+      if(!DimNear(d.Dimgap,0.625)||!DimNear(d.Dimscale,scale)||!DimNear(d.Dimtxt,2.5)||!DimNear(d.Dimlfac,0.5)||
        !DimNear(d.Dimasz,1.25)||!ArrowSignature(d,tr).Contains(BoldTickName))
        throw new System.Exception("AB preserved native DIM fixture failed "+scale);
      }
      tr.Abort();
     }});
    }
-   say("PASS: A/B original DIM style, measurement and bold tick fixtures (7 native scales)");
+   say("PASS: A/B original DIM style, measurement, text gap and bold tick fixtures (7 native scales)");
   }
  }
 }
