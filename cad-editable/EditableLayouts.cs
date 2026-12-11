@@ -60,6 +60,49 @@ namespace CadSheetExport {
    double glyph=DimGlyphHeight(d,tr);
    if(glyph*paperFactor>MaxPaperDimHeight+1e-6)throw new System.Exception("Layout DIM glyph oversized | "+d.Handle);
   }
+  // TransformBy on a native entity is not a general affine transform.
+  // Keep non-uniform, sheared, degenerate and mirrored source INSERTs intact.
+  // A uniform parent can be expanded; each nested INSERT is then checked
+  // in its new coordinate system before any of its definition is cloned.
+  static bool NativeABCanExpandTransform(Matrix3d xf){
+   var x=Vector3d.XAxis.TransformBy(xf);
+   var y=Vector3d.YAxis.TransformBy(xf);
+   var z=Vector3d.ZAxis.TransformBy(xf);
+   double a=x.Length,b=y.Length,c=z.Length;
+   if(new[]{a,b,c}.Any(v=>double.IsNaN(v)||double.IsInfinity(v)||v<=1e-12))return false;
+   double scale=Math.Max(a,Math.Max(b,c));
+   const double tol=1e-9;
+   if(Math.Abs(a-b)>tol*scale||Math.Abs(a-c)>tol*scale)return false;
+   x=x.GetNormal();y=y.GetNormal();z=z.GetNormal();
+   return Math.Abs(x.DotProduct(y))<=tol&&Math.Abs(x.DotProduct(z))<=tol&&
+          Math.Abs(y.DotProduct(z))<=tol&&x.CrossProduct(y).DotProduct(z)>0;
+  }
+  static bool NativeABScaleRejected(Autodesk.AutoCAD.Runtime.Exception ex){
+   return ex.ErrorStatus.ToString().IndexOf("CannotScaleNonUniformly",StringComparison.OrdinalIgnoreCase)>=0;
+  }
+  static bool TryExpandNativeABBlock(Database db,BlockTableRecord ms,BlockReference br,EditStats stats,Action<string> say,out List<ObjectId> children){
+   children=null;
+   string label=br.Handle.ToString()+" | "+br.Name;
+   ObjectId modelId=ms.ObjectId,blockId=br.ObjectId;
+   // A separate nested transaction is essential: DeepCloneObjects may have
+   // appended several children before a later TransformBy rejects the scale.
+   // Abort only this expansion, including its clones; never erase a source
+   // INSERT or continue with partly transformed children.
+   try{
+    using(var attempt=db.TransactionManager.StartTransaction()){
+     var model=(BlockTableRecord)attempt.GetObject(modelId,OpenMode.ForWrite);
+     var source=(BlockReference)attempt.GetObject(blockId,OpenMode.ForWrite);
+     var local=new EditStats();
+     var expanded=ExpandEditBlock(db,attempt,model,source,local,true);
+     attempt.Commit();
+     children=expanded;stats.Expanded+=local.Expanded;
+    }
+    return true;
+   }catch(Autodesk.AutoCAD.Runtime.Exception ex) when(NativeABScaleRejected(ex)){
+    say("AB RETAIN TRANSFORM REJECTED | "+label+" | "+ex.ErrorStatus+" | atomic expansion rolled back");
+    return false;
+   }
+  }
   static bool RetainNativeABBlock(BlockReference br,Transaction tr,Action<string> say){
    var b=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
    if(b.IsFromExternalReference||b.IsFromOverlayReference){say("AB RETAIN XREF | "+br.Handle+" | "+b.Name);return true;}
@@ -68,10 +111,13 @@ namespace CadSheetExport {
    if(HasAttributes(br,tr)||br.IsDynamicBlock){return true;}
    // MINSERT contains an array of instances, not a single BlockTransform.
    if(br is MInsertBlock){say("AB RETAIN MINSERT | "+br.Handle);return true;}
+   if(!NativeABCanExpandTransform(br.BlockTransform)){
+    say("AB RETAIN AFFINE BLOCK | "+br.Handle+" | "+b.Name+" | scale="+br.ScaleFactors);
+    return true;
+   }
    return false;
   }
   static void NativeABEntity(Database db,Transaction tr,BlockTableRecord ms,ObjectId id,List<NativeView> views,EditStats stats,Action<string> say,int depth){
-   if(depth>32)throw new System.Exception("Layout block nesting limit");
    var e=EditEntity(tr,id,OpenMode.ForWrite);
    if(e==null)throw new System.Exception("Layout model entity missing");
    if(e is BlockReference br&&!RetainNativeABBlock(br,tr,say)){
@@ -79,11 +125,19 @@ namespace CadSheetExport {
     // wrapper's children visible by expanding it.
     var parentLayer=(LayerTableRecord)tr.GetObject(br.LayerId,OpenMode.ForRead);
     bool frozenInView=views.Any(v=>v.Frozen.Contains(br.LayerId));
-    if(br.Visible&&!parentLayer.IsOff&&!parentLayer.IsFrozen&&!frozenInView){
-     foreach(var child in ExpandEditBlock(db,tr,ms,br,stats,true))NativeABEntity(db,tr,ms,child,views,stats,say,depth+1);
-     return;
-    }
-    say("AB RETAIN HIDDEN/FROZEN BLOCK | "+br.Handle+" | layer="+br.Layer);
+    if(depth>=32){
+     say("AB RETAIN DEEP BLOCK | "+br.Handle+" | depth="+depth);
+    }else if(br.Visible&&!parentLayer.IsOff&&!parentLayer.IsFrozen&&!frozenInView){
+     List<ObjectId> children;
+     if(TryExpandNativeABBlock(db,ms,br,stats,say,out children)){
+      foreach(var child in children)NativeABEntity(db,tr,ms,child,views,stats,say,depth+1);
+      return;
+     }
+     // The failed nested transaction has already rolled back; reacquire
+     // the original entity in the owning transaction before retaining it.
+     e=EditEntity(tr,id,OpenMode.ForWrite);
+     if(e==null||e.IsErased)throw new System.Exception("Native AB rollback lost original block: "+id);
+    }else say("AB RETAIN HIDDEN/FROZEN BLOCK | "+br.Handle+" | layer="+br.Layer);
    }
    if(e is Dimension d&&EditVisible(d,tr)){
     double scale=NativeDimScale(d,views,tr,say);
@@ -256,7 +310,53 @@ namespace CadSheetExport {
     for(int i=1;i<sorted.Count;i++)if(sorted[i].MinPoint.X<sorted[i-1].MaxPoint.X-1e-6)throw new System.Exception("Direct Model B sheet extents overlap");
    }
   }
+  static void NativeABAffineProbe(Action<string> say){
+   using(var db=new Database(true,true)){
+    InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForWrite);
+     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+     var inner=new BlockTableRecord{Name="AP_AB_AFFINE_INNER",Origin=Point3d.Origin};
+     var innerId=bt.Add(inner);tr.AddNewlyCreatedDBObject(inner,true);
+     var line=new Line(new Point3d(0,0,0),new Point3d(10,0,0));
+     inner.AppendEntity(line);tr.AddNewlyCreatedDBObject(line,true);
+     var circle=new Circle(new Point3d(5,5,0),Vector3d.ZAxis,2);
+     inner.AppendEntity(circle);tr.AddNewlyCreatedDBObject(circle,true);
+     var outer=new BlockTableRecord{Name="AP_AB_AFFINE_OUTER",Origin=Point3d.Origin};
+     var outerId=bt.Add(outer);tr.AddNewlyCreatedDBObject(outer,true);
+     var nonuniform=new BlockReference(new Point3d(12,20,0),innerId){ScaleFactors=new Scale3d(2,1,1),Rotation=0.31};
+     outer.AppendEntity(nonuniform);tr.AddNewlyCreatedDBObject(nonuniform,true);
+     var ordinary=new Line(new Point3d(0,0,0),new Point3d(3,4,0));
+     outer.AppendEntity(ordinary);tr.AddNewlyCreatedDBObject(ordinary,true);
+     var parent=new BlockReference(new Point3d(100,200,0),outerId);
+     var parentId=ms.AppendEntity(parent);tr.AddNewlyCreatedDBObject(parent,true);
+     var normal=new BlockReference(new Point3d(300,400,0),innerId);
+     var normalId=ms.AppendEntity(normal);tr.AddNewlyCreatedDBObject(normal,true);
+     var mirror=new BlockReference(new Point3d(500,600,0),innerId){ScaleFactors=new Scale3d(-1,1,1)};
+     var mirrorId=ms.AppendEntity(mirror);tr.AddNewlyCreatedDBObject(mirror,true);
+     if(!NativeABCanExpandTransform(parent.BlockTransform)||NativeABCanExpandTransform(nonuniform.BlockTransform)||NativeABCanExpandTransform(mirror.BlockTransform))
+      throw new System.Exception("AB affine transform classification fixture failed");
+     var stats=new EditStats{Sheet="AB_AFFINE_FIXTURE"};
+     var views=new List<NativeView>();
+     NativeABEntity(db,tr,ms,parentId,views,stats,say,0);
+     NativeABEntity(db,tr,ms,normalId,views,stats,say,0);
+     NativeABEntity(db,tr,ms,mirrorId,views,stats,say,0);
+     var output=stats.Order.Select(id=>EditEntity(tr,id,OpenMode.ForRead)).ToList();
+     var retained=output.OfType<BlockReference>().ToList();
+     if(stats.Expanded!=2||output.Count!=5||retained.Count!=2||output.OfType<Line>().Count()!=2||output.OfType<Circle>().Count()!=1)
+      throw new System.Exception("AB affine fixture lost or duplicated native geometry");
+     var nested=retained.Single(b=>b.ObjectId!=mirrorId);
+     if(nested.BlockTableRecord!=innerId||!DimNear(nested.ScaleFactors.X,2)||!DimNear(nested.ScaleFactors.Y,1)||
+        !DimNear(nested.Rotation,0.31)||nested.Position.DistanceTo(new Point3d(112,220,0))>1e-6||
+        !DimNear(mirror.ScaleFactors.X,-1))
+      throw new System.Exception("AB affine retained INSERT transform changed");
+     if(ms.Cast<ObjectId>().Count()!=output.Count)throw new System.Exception("AB affine fixture contains duplicate or orphan model geometry");
+     tr.Commit();
+    }});
+   }
+   say("PASS: A/B affine nested INSERT, reflected INSERT and ordinary editable sibling fixture");
+  }
   static void NativeABDimProbe(Action<string> say){
+   NativeABAffineProbe(say);
    using(var db=new Database(true,true)){
     InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
      var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
