@@ -10,94 +10,110 @@ namespace CadSheetExport {
   const string NativeABLayerPrefix="AP_CSE_B_";
   sealed class NativeView {
    public Viewport Vp;
-   public double PaperMmPerModelUnit;
    public HashSet<ObjectId> Frozen;
   }
-  static double PaperMmPerUnit(Layout l){
-   // Revit normally writes millimetre paper coordinates. The viewport
-   // scale maps model coordinates to paper coordinates; inches need 25.4.
-   return string.Equals(l.PlotPaperUnits.ToString(),"Inches",StringComparison.OrdinalIgnoreCase)?25.4:1.0;
+  // A/B do NOT project dimensions to paper millimetres. Preserve the
+  // source effective DimStyle, overrides, text style and annotation scale.
+  sealed class NativeABDimState {
+   public double[] Values;
+   public double? Raw;
+   public string Text,Style,TextStyle;
+   public AnnotativeStates Annotative;
+   public double Tick,Arrow,Glyph;
   }
-  static double NativeDimScale(Dimension d,List<NativeView> views,Transaction tr,Action<string> say){
-   Extents3d ext=EditBounds(d);
-   // Use measured definition points, not oversized text extents, for
-   // assigning a dimension to its view. A dimension can be shared by
-   // several viewports: choose the scale giving the closest source paper
-   // text height to the original annotation convention.
-   if(d is RotatedDimension r)ext=new Extents3d(r.XLine1Point,r.XLine1Point);
-   if(d is RotatedDimension rd)ext.AddPoint(rd.XLine2Point);
-   if(d is AlignedDimension ad){ext=new Extents3d(ad.XLine1Point,ad.XLine1Point);ext.AddPoint(ad.XLine2Point);}
-   if(d is RadialDimension rad){ext=new Extents3d(rad.Center,rad.Center);ext.AddPoint(rad.ChordPoint);}
-   var candidates=views.Where(v=>IsTop2D(v.Vp)&&IntersectsView(v.Vp,ext)&&!v.Frozen.Contains(d.LayerId)).ToList();
-   if(candidates.Count==0)return 0;
-   var scales=candidates.Select(v=>v.PaperMmPerModelUnit).Distinct().OrderBy(x=>x).ToArray();
-   if(scales.Length==1)return scales[0];
-   double text=d.Dimtxt;
-   using(var style=d.GetDimstyleData()){
-    if(!style.Dimtxsty.IsNull){
-     var font=tr.GetObject(style.Dimtxsty,OpenMode.ForRead) as TextStyleTableRecord;
-     if(font!=null&&font.TextSize>0)text=font.TextSize;
-    }
+  static NativeABDimState CaptureNativeABDim(Dimension d,Transaction tr){
+   using(var data=d.GetDimstyleData()){
+    var font=data.Dimtxsty.IsNull?null:tr.GetObject(data.Dimtxsty,OpenMode.ForRead) as TextStyleTableRecord;
+    return new NativeABDimState{
+     Values=new[]{d.Dimscale,d.Dimtxt,d.Dimlfac,d.Dimexe,d.Dimexo,d.Dimdle,d.Dimgap,d.Dimdli,d.Dimcen,font==null?0:font.TextSize},
+     Raw=RawDimLength(d),Text=d.DimensionText??"",Style=d.DimensionStyle.Handle.ToString(),
+     TextStyle=data.Dimtxsty.IsNull?"":data.Dimtxsty.Handle.ToString(),Annotative=d.Annotative,
+     Tick=d.Dimtsz,Arrow=d.Dimasz,Glyph=DimGlyphHeight(d,tr)
+    };
    }
-   double nominal=text*(d.Dimscale>0?d.Dimscale:1);
-   double chosen=scales.OrderBy(x=>Math.Abs(Math.Log(Math.Max(1e-12,nominal*x/DefaultPaperDimHeight)))).ThenBy(x=>x).First();
-   say("AB DIM MULTIPLE VP SCALES | handle="+d.Handle+" | chosen="+DimNum(chosen)+" | candidates="+string.Join(",",scales.Select(DimNum)));
-   return chosen;
   }
-  // A/B retain native model coordinates; C retains its existing paper-mm path.
-  static bool NativeABBadGlyph(Dimension d,Transaction tr,double paperFactor){
-   double glyph=DimGlyphHeight(d,tr)*paperFactor;
-   return glyph>MaxPaperDimHeight+1e-6||(d.DimensionText!=" "&&glyph>0&&glyph<MinPaperDimHeight-1e-6);
+  static void AssertNativeABDim(Dimension d,Transaction tr,NativeABDimState before,bool tickChanged){
+   var after=CaptureNativeABDim(d,tr);
+   if(before.Values.Where((v,i)=>!DimNear(v,after.Values[i])).Any()||
+      before.Raw.HasValue&&(!after.Raw.HasValue||!DimNear(before.Raw.Value,after.Raw.Value))||
+      before.Text!=after.Text||before.Style!=after.Style||before.TextStyle!=after.TextStyle||before.Annotative!=after.Annotative)
+    throw new System.Exception("AB source DIM style/measurement changed | "+d.Handle+" | DIMSCALE="+DimNum(before.Values[0])+" -> "+DimNum(after.Values[0])+" | DIMTXT="+DimNum(before.Values[1])+" -> "+DimNum(after.Values[1]));
+   if(tickChanged){
+    if(!DimNear(after.Tick,0)||!DimNear(after.Arrow,before.Tick>0?before.Tick:before.Arrow)||
+       !ArrowSignature(d,tr).Contains(BoldTickName))
+     throw new System.Exception("AB bold tick size/style changed | "+d.Handle);
+   }else if(!DimNear(before.Tick,after.Tick)||!DimNear(before.Arrow,after.Arrow))
+    throw new System.Exception("AB original arrow size changed | "+d.Handle);
+   if(before.Glyph>0&&after.Glyph>0&&!DimNear(before.Glyph,after.Glyph))
+    throw new System.Exception("AB original DIM glyph height changed | "+d.Handle+" | "+DimNum(before.Glyph)+" -> "+DimNum(after.Glyph));
   }
-  static void VerifyNativeABDimAppearance(Dimension d,Transaction tr,double paperFactor){
-   double paperText=d.Dimtxt*d.Dimscale*paperFactor;
-   if(d.Annotative==AnnotativeStates.True||!DimNear(d.Dimscale,1)||!PaperDimHeightOK(paperText)||NativeABBadGlyph(d,tr,paperFactor))
-    throw new System.Exception("AB DIM scale/glyph invalid | "+d.Handle+" | paper="+DimNum(paperText)+" | glyph="+DimNum(DimGlyphHeight(d,tr)*paperFactor));
+  static bool NativeABNeedsBoldTick(Dimension d,Transaction tr){
+   if(!(d is RotatedDimension||d is AlignedDimension))return false;
+   using(var data=d.GetDimstyleData()){
+    if(d.Dimtsz>0)return true;
+    if(d.Dimasz<=0)return false;
+    return IsTickArrow(data.Dimsah?data.Dimblk1:data.Dimblk,tr)||IsTickArrow(data.Dimsah?data.Dimblk2:data.Dimblk,tr);
+   }
   }
-  static void NormalizeLayoutDimension(Dimension d,Transaction tr,double paperFactor,EditStats stats){
-   if(paperFactor<=1e-12||double.IsNaN(paperFactor)||double.IsInfinity(paperFactor))throw new System.Exception("Invalid Layout annotation scale");
-   double lfac=d.Dimlfac;double? raw=RawDimLength(d);
-   string original=d.DimensionText??"";
-   double oldScale=d.Dimscale;
-   bool annotative=d.Annotative==AnnotativeStates.True;
-   if(annotative||oldScale<=0||double.IsNaN(oldScale)||double.IsInfinity(oldScale))oldScale=1;
-   double ht=d.Dimtxt,asz=d.Dimasz,exe=d.Dimexe,exo=d.Dimexo,gap=d.Dimgap,dli=d.Dimdli,cen=d.Dimcen,tick=d.Dimtsz,dle=d.Dimdle;
-   NormalizeFixedDimText(d,tr,ref ht);
-   double nominal=ht*oldScale*paperFactor;
-   bool resize=!PaperDimHeightOK(nominal);
-   double wanted=resize?DefaultPaperDimHeight:nominal;
-   double graphicFactor=oldScale*paperFactor;
-   if(resize&&nominal>1e-12&&!double.IsInfinity(nominal)&&!double.IsNaN(nominal))graphicFactor*=wanted/nominal;
-   d.Annotative=AnnotativeStates.False;
-   d.Dimscale=1;
-   // Materialize each graphic variable in native coordinates in one pass.
-   // Do not normalize to paper coordinates then change DIMSCALE again.
-   d.Dimtxt=wanted/paperFactor;
-   d.Dimtsz=PaperDimAccessory(tick,graphicFactor,wanted,0.25,1.0,0.5,false,true)/paperFactor;
-   d.Dimasz=PaperDimAccessory(asz,graphicFactor,wanted,0.25,1.5,0.75,false,true)/paperFactor;
-   d.Dimgap=PaperDimAccessory(gap,graphicFactor,wanted,0.1,0.5,0.25,true,true)/paperFactor;
-   d.Dimexe=PaperDimAccessory(exe,graphicFactor,wanted,0.15,0.6,0.4,false,true)/paperFactor;
-   d.Dimexo=PaperDimAccessory(exo,graphicFactor,wanted,0.15,0.6,0.4,false,true)/paperFactor;
-   d.Dimdle=PaperDimAccessory(dle,graphicFactor,wanted,0.15,0.75,0.4,false,true)/paperFactor;
-   d.Dimdli=PaperLength(dli,graphicFactor,7.5,30)/paperFactor;
-   d.Dimcen=PaperLength(cen,graphicFactor,0,15)/paperFactor;
-   ApplyBoldTick(d,tr,wanted/paperFactor);
-   d.Dimscale=1;d.Dimlfac=lfac;
-   if((d.DimensionText??"")!=original)d.DimensionText=original;
-   d.ResetTextDefinedSize();
-   d.RecomputeDimensionBlock(true);
-   if(NativeABBadGlyph(d,tr,paperFactor)){
-    // Only remove inline height formatting if actual text is out of range.
-    string corrected=System.Text.RegularExpressions.Regex.Replace(original,@"(?<!\\)\\H[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[xX]?;","");
-    if(corrected!=original)d.DimensionText=corrected;
-    d.ResetTextDefinedSize();
+  static void PreserveNativeABDim(Dimension d,Transaction tr,EditStats stats){
+   var before=CaptureNativeABDim(d,tr);
+   bool changed=NativeABNeedsBoldTick(d,tr);
+   if(changed){
+    if(!d.IsWriteEnabled)d.UpgradeOpen();
+    // Preserve native tick length. ApplyBoldTick changes only arrow
+    // definition and the representation of tick size (DIMTSZ -> DIMASZ).
+    ApplyBoldTick(d,tr,d.Dimtxt);
     d.RecomputeDimensionBlock(true);
    }
-   var after=RawDimLength(d);
-   if(!DimNear(d.Dimlfac,lfac)||raw.HasValue&&(!after.HasValue||!DimNear(raw.Value,after.Value)))
-    throw new System.Exception("AB DIM changed measurement | "+d.Handle);
-   VerifyNativeABDimAppearance(d,tr,paperFactor);
-   stats.DimNormalized++;if(resize)stats.DimResized++;
+   AssertNativeABDim(d,tr,before,changed);
+   stats.DimNormalized++;
+  }
+  static List<Dimension> NativeABReachableDims(Transaction tr,params BlockTableRecord[] roots){
+   var visited=new HashSet<ObjectId>();
+   var todo=new Stack<ObjectId>(roots.Select(x=>x.ObjectId));
+   var dims=new List<Dimension>();
+   while(todo.Count>0){
+    var id=todo.Pop();if(!visited.Add(id))continue;
+    var block=tr.GetObject(id,OpenMode.ForRead) as BlockTableRecord;
+    if(block==null||block.IsFromExternalReference||block.IsFromOverlayReference)continue;
+    foreach(ObjectId eid in block){
+     if(eid.IsErased)continue;
+     var e=EditEntity(tr,eid,OpenMode.ForRead);
+     if(e is Dimension d)dims.Add(d);
+     else if(e is BlockReference br)todo.Push(br.BlockTableRecord);
+    }
+   }
+   return dims;
+  }
+  // A/B-specific expansion: do not use Model C's DIM projection transform.
+  // A scaled source block containing native DIM is retained as a block;
+  // translating/rotating unit-scale DIM is allowed only with identical style.
+  static List<ObjectId> ExpandNativeABBlock(Database db,Transaction tr,BlockTableRecord model,BlockReference br,EditStats stats){
+   var definition=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
+   if(definition.IsFromExternalReference||definition.IsFromOverlayReference)throw new System.Exception("AB cannot expand unbound Xref "+definition.Name);
+   var source=EditDrawOrder(definition,tr);
+   var output=new List<ObjectId>();
+   if(source.Count>0){
+    var map=new IdMapping();db.DeepCloneObjects(new ObjectIdCollection(source.ToArray()),model.ObjectId,map,false);
+    var mapped=EditMap(map);
+    foreach(ObjectId old in source){
+     ObjectId id;if(!mapped.TryGetValue(old,out id))throw new System.Exception("AB block child clone failed");
+     var e=EditEntity(tr,id,OpenMode.ForWrite);
+     if(e==null||e.OwnerId!=model.ObjectId)throw new System.Exception("AB invalid cloned entity");
+     InheritBlockStyle(e,br);
+     if(e is Dimension d){
+      var sourceDim=EditEntity(tr,old,OpenMode.ForRead) as Dimension;
+      if(sourceDim==null||!DimNear(Vector3d.XAxis.TransformBy(br.BlockTransform).Length,1))
+       throw new System.Exception("AB scaled DIM must remain in source block");
+      var before=CaptureNativeABDim(sourceDim,tr);
+      d.TransformBy(br.BlockTransform);
+      AssertNativeABDim(d,tr,before,false);
+     }else EditTransform(e,br.BlockTransform,tr);
+     RepairEditableRaster(e,tr);output.Add(id);
+    }
+   }
+   if(!br.IsWriteEnabled)br.UpgradeOpen();br.Erase();stats.Expanded++;
+   return output;
   }
   // TransformBy on a native entity is not a general affine transform.
   // Keep non-uniform, sheared, degenerate and mirrored source INSERTs intact.
@@ -128,9 +144,13 @@ namespace CadSheetExport {
     say("AB RETAIN AFFINE BLOCK | "+br.Handle+" | "+b.Name+" | scale="+br.ScaleFactors);
     return true;
    }
+   if(!DimNear(Vector3d.XAxis.TransformBy(br.BlockTransform).Length,1)&&b.Cast<ObjectId>().Any(id=>!id.IsErased&&tr.GetObject(id,OpenMode.ForRead) is Dimension)){
+    say("AB RETAIN SCALED DIM BLOCK | "+br.Handle+" | "+b.Name);
+    return true;
+   }
    return false;
   }
-  static void NativeABEntity(Database db,Transaction tr,BlockTableRecord ms,ObjectId id,List<NativeView> views,EditStats stats,Action<string> say,int depth,bool preserveBlocks=false,Dictionary<string,double> dimFactors=null){
+  static void NativeABEntity(Database db,Transaction tr,BlockTableRecord ms,ObjectId id,List<NativeView> views,EditStats stats,Action<string> say,int depth,bool preserveBlocks=false){
    var e=EditEntity(tr,id,OpenMode.ForWrite);
    if(e==null)throw new System.Exception("Layout model entity missing");
    if(!preserveBlocks&&e is BlockReference br&&!RetainNativeABBlock(br,tr,say)){
@@ -145,21 +165,13 @@ namespace CadSheetExport {
      // or TransformBy. The entire candidate is disposable.
      string label=br.Handle.ToString()+" | "+br.Name;
      List<ObjectId> children;
-     try{children=ExpandEditBlock(db,tr,ms,br,stats,true);}
+     try{children=ExpandNativeABBlock(db,tr,ms,br,stats);}
      catch(Autodesk.AutoCAD.Runtime.Exception ex){
       throw new System.Exception("AB expansion rejected | "+label+" | "+ex.ErrorStatus,ex);
      }
-     foreach(var child in children)NativeABEntity(db,tr,ms,child,views,stats,say,depth+1,false,dimFactors);
+     foreach(var child in children)NativeABEntity(db,tr,ms,child,views,stats,say,depth+1);
      return;
     }else say("AB RETAIN HIDDEN/FROZEN BLOCK | "+br.Handle+" | layer="+br.Layer);
-   }
-   if(e is Dimension d&&EditVisible(d,tr)){
-    double scale=NativeDimScale(d,views,tr,say);
-    if(scale>0){
-     NormalizeLayoutDimension(d,tr,scale,stats);
-     if(dimFactors!=null)dimFactors.Add(d.Handle.ToString(),scale);
-    }
-    else say("AB DIM SCALE UNRESOLVED | "+d.Handle+" | kept original");
    }
    RepairEditableRaster(e,tr);
    stats.Kept++;stats.Order.Add(id);
@@ -202,7 +214,7 @@ namespace CadSheetExport {
   static EditStats PrepareNativeABCandidate(string path,string temp,string layoutName,DwgVersion version,NativeABInventory original,bool preserveBlocks,Action<string> say){
    var stats=new EditStats{Sheet=layoutName};
    Dictionary<string,string> expected=null;
-   var dimFactors=new Dictionary<string,double>(StringComparer.OrdinalIgnoreCase);
+   var dimStates=new Dictionary<string,NativeABDimState>(StringComparer.OrdinalIgnoreCase);
    using(var db=Open(path)){
     InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
      var ld=(DBDictionary)tr.GetObject(db.LayoutDictionaryId,OpenMode.ForRead);
@@ -213,12 +225,11 @@ namespace CadSheetExport {
      var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
      var views=new List<NativeView>();
      var primary=layout.GetViewports();ObjectId overall=primary.Count>0?primary[0]:ObjectId.Null;
-     double unit=PaperMmPerUnit(layout);
      foreach(ObjectId id in paper){
       var vp=tr.GetObject(id,OpenMode.ForRead) as Viewport;
-      if(vp!=null&&id!=overall&&vp.Number!=1&&vp.Height>0&&vp.ViewHeight>0)views.Add(new NativeView{Vp=vp,PaperMmPerModelUnit=unit*vp.Height/vp.ViewHeight,Frozen=new HashSet<ObjectId>(vp.GetFrozenLayers().Cast<ObjectId>())});
+      if(vp!=null&&id!=overall&&vp.Number!=1&&vp.Height>0&&vp.ViewHeight>0)views.Add(new NativeView{Vp=vp,Frozen=new HashSet<ObjectId>(vp.GetFrozenLayers().Cast<ObjectId>())});
      }
-     foreach(ObjectId id in EditDrawOrder(ms,tr))NativeABEntity(db,tr,ms,id,views,stats,say,0,preserveBlocks,dimFactors);
+     foreach(ObjectId id in EditDrawOrder(ms,tr))NativeABEntity(db,tr,ms,id,views,stats,say,0,preserveBlocks);
      expected=NativeABHandles(stats.Order,tr,true);
      NativeABAssertInventory(expected,NativeABHandles(ms.Cast<ObjectId>(),tr),"before save model");
      if(preserveBlocks)NativeABAssertInventory(original.Model,expected,"safe retry original model");
@@ -226,9 +237,11 @@ namespace CadSheetExport {
       var order=(DrawOrderTable)tr.GetObject(ms.DrawOrderTableId,OpenMode.ForWrite);
       order.SetRelativeDrawOrder(new ObjectIdCollection(stats.Order.ToArray()));
      }
-     foreach(ObjectId id in paper){
-      var d=tr.GetObject(id,OpenMode.ForRead) as Dimension;
-      if(d!=null){if(!d.IsWriteEnabled)d.UpgradeOpen();NormalizeLayoutDimension(d,tr,unit,stats);dimFactors.Add(d.Handle.ToString(),unit);}
+     // Include dimensions inside retained source blocks, not just direct
+     // Model/Paper entities. Do not edit external Xrefs or global styles.
+     foreach(var d in NativeABReachableDims(tr,ms,paper)){
+      PreserveNativeABDim(d,tr,stats);
+      dimStates.Add(d.Handle.ToString(),CaptureNativeABDim(d,tr));
      }
      NativeABAssertInventory(original.Paper,NativeABHandles(paper.Cast<ObjectId>(),tr),"before save paper");
      tr.Commit();
@@ -245,15 +258,13 @@ namespace CadSheetExport {
     var layout=(Layout)tr.GetObject(ld.GetAt(layoutName),OpenMode.ForRead);
     var paper=(BlockTableRecord)tr.GetObject(layout.BlockTableRecordId,OpenMode.ForRead);
     int checkedDims=0;
-    foreach(var id in ms.Cast<ObjectId>().Concat(paper.Cast<ObjectId>())){
-     double factor;
-     if(id.IsErased||!dimFactors.TryGetValue(id.Handle.ToString(),out factor))continue;
-     var d=EditEntity(tr,id,OpenMode.ForRead) as Dimension;
-     if(d==null)throw new System.Exception("AB persisted DIM missing | "+id.Handle);
-     VerifyNativeABDimAppearance(d,tr,factor);
+    foreach(var d in NativeABReachableDims(tr,ms,paper)){
+     NativeABDimState state;
+     if(!dimStates.TryGetValue(d.Handle.ToString(),out state))throw new System.Exception("AB unexpected persisted DIM | "+d.Handle);
+     AssertNativeABDim(d,tr,state,false);
      checkedDims++;
     }
-    if(checkedDims!=dimFactors.Count)throw new System.Exception("AB persisted DIM count mismatch");
+    if(checkedDims!=dimStates.Count)throw new System.Exception("AB persisted DIM count mismatch");
     say("AB DIM REOPEN VERIFIED | "+layoutName+" | count="+checkedDims);
    }
    return stats;
@@ -282,7 +293,7 @@ namespace CadSheetExport {
      }
      // Publication errors are not caught by the optional-edit fallback.
      File.Replace(temp,path,null);
-     if(preserveBlocks)say("AB SAFE SOURCE | "+layoutName+" | retained original model blocks; direct DIM normalization only");
+     if(preserveBlocks)say("AB SAFE SOURCE | "+layoutName+" | retained original model blocks; native DIM style and bold ticks only");
      say("AB EDITABLE SOURCE | "+layoutName+" | direct model="+stats.Order.Count+" | expanded="+stats.Expanded+" | normalized dims="+stats.DimNormalized);
      return;
     }finally{if(File.Exists(temp))File.Delete(temp);}
@@ -361,7 +372,7 @@ namespace CadSheetExport {
      if(!owners.TryGetValue(parts[i].Layer,out wrapper))continue; // paper-only
      owners.Remove(parts[i].Layer);
      var stats=new EditStats();
-     foreach(var id in ExpandEditBlock(db,tr,ms,wrapper,stats,true)){
+     foreach(var id in ExpandNativeABBlock(db,tr,ms,wrapper,stats)){
       var e=EditEntity(tr,id,OpenMode.ForWrite);
       ObjectId layerId,oldId=e.LayerId;
       if(!g.Layers.TryGetValue(oldId,out layerId)){layerId=NativeABLayer(db,tr,oldId,i+1);g.Layers.Add(oldId,layerId);}
@@ -525,29 +536,22 @@ namespace CadSheetExport {
     InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
      var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
      var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
-     foreach(double f in new[]{0.005,0.01,0.02,0.04,0.05,0.1,0.2,1.0,25.4}){
-      var d=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(1000,0,0),new Point3d(500,300,0),"",db.Dimstyle);
+     foreach(double scale in new[]{1.0,10.0,20.0,25.0,50.0,100.0,200.0}){
+      var d=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(1000,0,0),new Point3d(500,300,0),"<> mm",db.Dimstyle);
       ms.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
-      d.Annotative=AnnotativeStates.False;d.Dimtxt=2.5/f;d.Dimscale=1;d.Dimlfac=1;d.Dimtsz=1.25/f;d.Dimexe=1/f;d.Dimexo=1/f;
+      d.Annotative=AnnotativeStates.False;d.Dimtxt=2.5;d.Dimscale=scale;d.Dimlfac=0.5;d.Dimtsz=1.25;d.Dimexe=1;d.Dimexo=1;
       d.RecomputeDimensionBlock(true);
-      NormalizeLayoutDimension(d,tr,f,new EditStats());
-      if(!DimNear(RawDimLength(d).Value,1000)||!DimNear(d.Dimlfac,1)||!DimNear(d.Dimtxt*d.Dimscale*f,2.5)||
-       !DimNear(d.Dimscale,1)||!DimNear(d.Dimasz*d.Dimscale*f,1.25)||!ArrowSignature(d,tr).Contains(BoldTickName))throw new System.Exception("AB native model DIM fixture failed "+f);
-      VerifyNativeABDimAppearance(d,tr,f);
-      var tiny=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(1000,0,0),new Point3d(500,350,0),"",db.Dimstyle);
-      ms.AppendEntity(tiny);tr.AddNewlyCreatedDBObject(tiny,true);
-      tiny.Annotative=AnnotativeStates.False;tiny.Dimscale=1;tiny.Dimtxt=0.025/f;tiny.Dimlfac=0.5;
-      tiny.Dimtsz=0.0125/f;tiny.Dimexe=0.01/f;tiny.Dimexo=0.01/f;
-      tiny.RecomputeDimensionBlock(true);
-      NormalizeLayoutDimension(tiny,tr,f,new EditStats());
-      if(!DimNear(tiny.Dimscale,1)||!DimNear(tiny.Dimtxt*f,2.5)||!DimNear(tiny.Dimlfac,0.5)||!DimNear(RawDimLength(tiny).Value,1000))
-       throw new System.Exception("AB undersized DIM repair fixture failed "+f);
-      VerifyNativeABDimAppearance(tiny,tr,f);
+      var before=CaptureNativeABDim(d,tr);
+      PreserveNativeABDim(d,tr,new EditStats());
+      AssertNativeABDim(d,tr,before,true);
+      if(!DimNear(d.Dimscale,scale)||!DimNear(d.Dimtxt,2.5)||!DimNear(d.Dimlfac,0.5)||
+       !DimNear(d.Dimasz,1.25)||!ArrowSignature(d,tr).Contains(BoldTickName))
+       throw new System.Exception("AB preserved native DIM fixture failed "+scale);
      }
      tr.Abort();
     }});
    }
-   say("PASS: A/B native model measurement and projected DIM appearance fixtures (9 factors, including undersized text)");
+   say("PASS: A/B original DIM style, measurement and bold tick fixtures (7 native scales)");
   }
  }
 }
