@@ -97,10 +97,98 @@ namespace CadSheetExport {
    }
    return dims;
   }
+  // B only: preserve coordinates as well as the scalar DIM properties.
+  // Moving a DIM between owners may leave its anonymous display block or
+  // user-positioned MText at stale coordinates. Rebuild after the move.
+  sealed class NativeABPlacement {
+   public Point3d Text;
+   public bool Default;
+   public Point3d[] Points;
+   public Extents3d Bounds;
+   public double Glyph;
+  }
+  static Point3d[] NativeABLinearPoints(Dimension d){
+   if(d is RotatedDimension r)return new[]{r.XLine1Point,r.XLine2Point,r.DimLinePoint};
+   if(d is AlignedDimension a)return new[]{a.XLine1Point,a.XLine2Point,a.DimLinePoint};
+   return new Point3d[0];
+  }
+  static NativeABPlacement CaptureNativeABPlacement(Dimension d,Transaction tr){
+   return new NativeABPlacement{Text=d.TextPosition,Default=d.UsingDefaultTextPosition,
+    Points=NativeABLinearPoints(d),Bounds=EditBounds(d),Glyph=DimGlyphHeight(d,tr)};
+  }
+  static double NativeABPositionTolerance(NativeABPlacement p){
+   return Math.Max(1e-4,Math.Max(0,p.Glyph)*0.05);
+  }
+  static void AssertNativeABPlacement(Dimension d,Transaction tr,NativeABPlacement expected,string stage){
+   var actual=CaptureNativeABPlacement(d,tr);
+   double tol=NativeABPositionTolerance(expected);
+   // Definition points must move exactly with the measured geometry.
+   if(actual.Points.Length!=expected.Points.Length||actual.Points.Where((p,i)=>p.DistanceTo(expected.Points[i])>1e-4).Any())
+    throw new System.Exception("AB B DIM definition points changed | "+stage+" | "+d.Handle);
+   if(actual.Default!=expected.Default||actual.Text.DistanceTo(expected.Text)>tol)
+    throw new System.Exception("AB B DIM text position mismatch | "+stage+" | "+d.Handle+" | expected="+expected.Text+" | actual="+actual.Text);
+   // Also compare the actual rendered entity envelope. A stale anonymous
+   // *D block can be wrong even if TextPosition itself is correct.
+   double visualTol=Math.Max(tol,Math.Max(0,expected.Glyph)*0.5);
+   if(actual.Bounds.MinPoint.DistanceTo(expected.Bounds.MinPoint)>visualTol||
+      actual.Bounds.MaxPoint.DistanceTo(expected.Bounds.MaxPoint)>visualTol)
+    throw new System.Exception("AB B DIM display bounds mismatch | "+stage+" | "+d.Handle+" | expected="+expected.Bounds+" | actual="+actual.Bounds);
+  }
+  static void TransformNativeABMergedDimension(Dimension d,Dimension source,Matrix3d xf,Transaction tr,Action<string> say){
+   // Merge wrappers are translations. Keep a strict check rather than
+   // silently approximating a rotated/scaled dimension envelope.
+   if((Vector3d.XAxis.TransformBy(xf)-Vector3d.XAxis).Length>1e-9||
+      (Vector3d.YAxis.TransformBy(xf)-Vector3d.YAxis).Length>1e-9||
+      (Vector3d.ZAxis.TransformBy(xf)-Vector3d.ZAxis).Length>1e-9)
+    throw new System.Exception("AB B unexpected non-translation sheet transform");
+   var before=CaptureNativeABPlacement(source,tr);
+   var expected=new NativeABPlacement{
+    Text=before.Text.TransformBy(xf),Default=before.Default,
+    Points=before.Points.Select(p=>p.TransformBy(xf)).ToArray(),
+    Bounds=new Extents3d(before.Bounds.MinPoint.TransformBy(xf),before.Bounds.MaxPoint.TransformBy(xf)),Glyph=before.Glyph
+   };
+   d.TransformBy(xf);
+   if(expected.Default){
+    d.UsingDefaultTextPosition=true;
+   }else{
+    // Absolute WCS target calculated from source, not an incremental
+    // offset. Prevent both missing translation and double translation.
+    d.TextPosition=expected.Text;
+    d.UsingDefaultTextPosition=false;
+   }
+   d.RecomputeDimensionBlock(true);
+   if(expected.Default&&d.TextPosition.DistanceTo(expected.Text)>NativeABPositionTolerance(expected)){
+    // Some Revit DIMs have a source position which the target engine
+    // cannot recreate in default mode. Preserve the actual source
+    // position as a manual override rather than letting the text jump.
+    d.TextPosition=expected.Text;d.UsingDefaultTextPosition=false;
+    d.RecomputeDimensionBlock(true);expected.Default=false;
+    if(say!=null)say("AB B DIM DEFAULT POSITION RETAINED AS EXPLICIT | "+d.Handle);
+   }
+   AssertNativeABPlacement(d,tr,expected,"translated");
+  }
+  static void VerifyNativeABMergedDimPositions(Database db,Dictionary<string,NativeABPlacement> expected,Action<string> say){
+   using(var tr=db.TransactionManager.StartTransaction()){
+    var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+    var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
+    int count=0;
+    foreach(ObjectId id in ms){
+     if(id.IsErased)continue;
+     var d=EditEntity(tr,id,OpenMode.ForRead) as Dimension;
+     if(d==null)continue;
+     NativeABPlacement state;
+     if(!expected.TryGetValue(d.Handle.ToString(),out state))throw new System.Exception("AB B unexpected direct DIM on reopen | "+d.Handle);
+     AssertNativeABPlacement(d,tr,state,"merged DWG reopen");count++;
+     if(count%2000==0)say("AB B DIM POSITION REOPEN | "+count+"/"+expected.Count);
+    }
+    if(count!=expected.Count)throw new System.Exception("AB B merged DIM count mismatch | "+count+"/"+expected.Count);
+    say("AB B DIM POSITION REOPEN OK | count="+count);
+   }
+  }
   // A/B-specific expansion: do not use Model C's DIM projection transform.
   // A scaled source block containing native DIM is retained as a block;
   // translating/rotating unit-scale DIM is allowed only with identical style.
-  static List<ObjectId> ExpandNativeABBlock(Database db,Transaction tr,BlockTableRecord model,BlockReference br,EditStats stats){
+  static List<ObjectId> ExpandNativeABBlock(Database db,Transaction tr,BlockTableRecord model,BlockReference br,EditStats stats,bool mergedB=false,Action<string> say=null){
    var definition=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
    if(definition.IsFromExternalReference||definition.IsFromOverlayReference)throw new System.Exception("AB cannot expand unbound Xref "+definition.Name);
    var source=EditDrawOrder(definition,tr);
@@ -118,7 +206,8 @@ namespace CadSheetExport {
       if(sourceDim==null||!DimNear(Vector3d.XAxis.TransformBy(br.BlockTransform).Length,1))
        throw new System.Exception("AB scaled DIM must remain in source block");
       var before=CaptureNativeABDim(sourceDim,tr);
-      d.TransformBy(br.BlockTransform);
+      if(mergedB)TransformNativeABMergedDimension(d,sourceDim,br.BlockTransform,tr,say);
+      else d.TransformBy(br.BlockTransform);
       AssertNativeABDim(d,tr,before,false);
      }else EditTransform(e,br.BlockTransform,tr);
      RepairEditableRaster(e,tr);output.Add(id);
@@ -599,7 +688,7 @@ namespace CadSheetExport {
    if(a.IsTransparencyOverridden)b.Transparency=a.Transparency;
    if(a.IsPlotStyleOverridden)b.PlotStyleNameId=a.PlotStyleNameId;
   }
-  static List<NativeABGroup> ExpandNativeLayoutMerge(Database db,List<LayerAndLayout> parts,Action<string> say){
+  static List<NativeABGroup> ExpandNativeLayoutMerge(Database db,List<LayerAndLayout> parts,Action<string> say,Dictionary<string,NativeABPlacement> expectedDims){
    var groups=new List<NativeABGroup>();
    // Expand after all layout tabs are created, BEFORE the sole viewport
    // activation pass. Preserve each sheet's layer ownership and draw order.
@@ -619,11 +708,12 @@ namespace CadSheetExport {
      if(!owners.TryGetValue(parts[i].Layer,out wrapper))continue; // paper-only
      owners.Remove(parts[i].Layer);
      var stats=new EditStats();
-     foreach(var id in ExpandNativeABBlock(db,tr,ms,wrapper,stats)){
+     foreach(var id in ExpandNativeABBlock(db,tr,ms,wrapper,stats,true,say)){
       var e=EditEntity(tr,id,OpenMode.ForWrite);
       ObjectId layerId,oldId=e.LayerId;
       if(!g.Layers.TryGetValue(oldId,out layerId)){layerId=NativeABLayer(db,tr,oldId,i+1);g.Layers.Add(oldId,layerId);}
       e.LayerId=layerId;g.Order.Add(id);
+      if(e is Dimension dim)expectedDims.Add(dim.Handle.ToString(),CaptureNativeABPlacement(dim,tr));
      }
      say("AB B DIRECT MODEL "+(i+1)+"/"+parts.Count+" | "+g.Name+" | entities="+g.Order.Count+" | layers="+g.Layers.Count+" | registered layer properties verified");
     }
@@ -764,6 +854,42 @@ namespace CadSheetExport {
     var final=NativeABReadInventory(path,layoutName);
     NativeABAssertInventory(safe.Model,final.Model,"fixture original fallback");
     say("PASS: A/B save-reopen rejection, fresh-database safe retry and byte-identical original fallback");
+   }finally{Directory.Delete(folder,true);}
+  }
+  static void NativeABPlacementProbe(Action<string> say){
+   string folder=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),"AP_B_DIM_POS_"+Guid.NewGuid().ToString("N"))).FullName;
+   string path=Path.Combine(folder,"fixture.dwg");
+   var expected=new Dictionary<string,NativeABPlacement>(StringComparer.OrdinalIgnoreCase);
+   try{
+    using(var db=new Database(true,true)){
+     InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+      var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForWrite);
+      var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+      var def=new BlockTableRecord{Name="AP_B_POSITION_FIXTURE",Origin=Point3d.Origin};
+      var defId=bt.Add(def);tr.AddNewlyCreatedDBObject(def,true);
+      foreach(bool manual in new[]{false,true})foreach(double angle in new[]{0.0,Math.PI/2}){
+       var p=new Point3d(1000,2000,0);var dir=new Vector3d(Math.Cos(angle),Math.Sin(angle),0);
+       var perp=new Vector3d(-dir.Y,dir.X,0);
+       var d=new RotatedDimension(angle,p,p+dir*1000,p+dir*500+perp*300,"",db.Dimstyle);
+       def.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
+       d.Dimscale=50;d.Dimtxt=2.5;d.Dimtad=1;d.Dimgap=0.625;d.Dimtsz=1.25;d.Dimtmove=2;
+       d.RecomputeDimensionBlock(true);
+       if(manual){d.TextPosition=p+dir*300+perp*600;d.UsingDefaultTextPosition=false;d.RecomputeDimensionBlock(true);}
+       PreserveNativeABDim(d,tr,new EditStats());
+      }
+      var br=new BlockReference(new Point3d(8500000,-4300000,0),defId);
+      ms.AppendEntity(br);tr.AddNewlyCreatedDBObject(br,true);
+      foreach(var id in ExpandNativeABBlock(db,tr,ms,br,new EditStats(),true,say)){
+       var d=(Dimension)tr.GetObject(id,OpenMode.ForRead);
+       expected.Add(d.Handle.ToString(),CaptureNativeABPlacement(d,tr));
+      }
+      if(expected.Count!=4)throw new System.Exception("AB B placement fixture count mismatch");
+      tr.Commit();
+     }});
+     db.SaveAs(path,DwgVersion.AC1032);
+    }
+    using(var check=Open(path))VerifyNativeABMergedDimPositions(check,expected,say);
+    say("PASS: B large translation of horizontal/vertical automatic/manual DIM, persisted text position and display envelope");
    }finally{Directory.Delete(folder,true);}
   }
   static void NativeABDimProbe(Action<string> say){
