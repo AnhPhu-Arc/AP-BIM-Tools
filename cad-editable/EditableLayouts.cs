@@ -25,7 +25,7 @@ namespace CadSheetExport {
    using(var data=d.GetDimstyleData()){
     var font=data.Dimtxsty.IsNull?null:tr.GetObject(data.Dimtxsty,OpenMode.ForRead) as TextStyleTableRecord;
     return new NativeABDimState{
-     Values=new[]{d.Dimscale,d.Dimtxt,d.Dimlfac,d.Dimexe,d.Dimexo,d.Dimdle,d.Dimgap,d.Dimdli,d.Dimcen,font==null?0:font.TextSize},
+     Values=new[]{d.Dimscale,d.Dimtxt,d.Dimlfac,d.Dimexe,d.Dimexo,d.Dimdle,d.Dimgap,d.Dimdli,d.Dimcen,font==null?0:font.TextSize,d.Dimfxlen},
      Raw=RawDimLength(d),Text=d.DimensionText??"",Style=d.DimensionStyle.Handle.ToString(),
      TextStyle=data.Dimtxsty.IsNull?"":data.Dimtxsty.Handle.ToString(),Annotative=d.Annotative,
      Tick=d.Dimtsz,Arrow=d.Dimasz,Glyph=DimGlyphHeight(d,tr)
@@ -68,23 +68,93 @@ namespace CadSheetExport {
    // Preserve original larger legitimate gaps and negative text box flag.
    return (original<0?-1:1)*Math.Max(Math.Abs(original),minimum);
   }
+  // A/B only: custom arrow blocks do not necessarily honor DIMDLE.
+  // Embed a thin, symmetric line through the bold tick. This guarantees
+  // the requested visible overhang on either orientation, without adding
+  // loose geometry to model space or editing the Model C tick definition.
+  static ObjectId NativeABExtendedTick(Database db,Transaction tr,double ratio){
+   ratio=Math.Round(ratio,6);
+   string name=BoldTickName+"_AB_EXT_"+ratio.ToString("0.000000",System.Globalization.CultureInfo.InvariantCulture).Replace(".","_");
+   var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+   if(bt.Has(name)){
+    var existing=(BlockTableRecord)tr.GetObject(bt[name],OpenMode.ForRead);
+    var entities=existing.Cast<ObjectId>().Select(id=>tr.GetObject(id,OpenMode.ForRead)).ToList();
+    var strokes=entities.OfType<Line>().ToList();var ticks=entities.OfType<Polyline>().ToList();
+    if(entities.Count!=2||strokes.Count!=1||ticks.Count!=1||
+       strokes[0].StartPoint.DistanceTo(new Point3d(-ratio,0,0))>1e-7||
+       strokes[0].EndPoint.DistanceTo(new Point3d(ratio,0,0))>1e-7||
+       ticks[0].NumberOfVertices!=2||!DimNear(ticks[0].GetStartWidthAt(0),BoldTickWidthRatio))
+     throw new System.Exception("AB extended tick definition conflict | "+name);
+    return existing.ObjectId;
+   }
+   if(!bt.IsWriteEnabled)bt.UpgradeOpen();
+   var def=new BlockTableRecord{Name=name,Origin=Point3d.Origin};
+   var bid=bt.Add(def);tr.AddNewlyCreatedDBObject(def,true);
+   var extension=new Line(new Point3d(-ratio,0,0),new Point3d(ratio,0,0));
+   extension.SetDatabaseDefaults(db);extension.Layer="0";extension.ColorIndex=0;extension.LineWeight=LineWeight.ByBlock;
+   def.AppendEntity(extension);tr.AddNewlyCreatedDBObject(extension,true);
+   const double q=0.3535533905932738;
+   var stroke=new Polyline(2);stroke.SetDatabaseDefaults(db);stroke.Layer="0";stroke.ColorIndex=0;stroke.LineWeight=LineWeight.LineWeight000;
+   stroke.AddVertexAt(0,new Point2d(-q,-q),0,BoldTickWidthRatio,BoldTickWidthRatio);
+   stroke.AddVertexAt(1,new Point2d(q,q),0,0,0);def.AppendEntity(stroke);tr.AddNewlyCreatedDBObject(stroke,true);
+   return bid;
+  }
+  static bool NativeABBothTicks(Dimension d,Transaction tr){
+   using(var data=d.GetDimstyleData()){
+    return d.Dimtsz>0||(IsTickArrow(data.Dimsah?data.Dimblk1:data.Dimblk,tr)&&IsTickArrow(data.Dimsah?data.Dimblk2:data.Dimblk,tr));
+   }
+  }
   static NativeABDimState PreserveNativeABDim(Dimension d,Transaction tr,EditStats stats){
    var before=CaptureNativeABDim(d,tr);
-   bool changed=NativeABNeedsBoldTick(d,tr);
    bool linear=d is RotatedDimension||d is AlignedDimension;
+   bool changed=NativeABNeedsBoldTick(d,tr);
+   bool bothTicks=linear&&NativeABBothTicks(d,tr);
+   double scale=before.Values[0];
+   bool known=linear&&before.Annotative!=AnnotativeStates.True&&scale>0&&!double.IsInfinity(scale)&&!double.IsNaN(scale);
    double gap=before.Values[6];
-   if(linear&&d.DimensionText!=" ")
-    gap=NativeABGap(gap,before.Values[0],before.Glyph,before.Values[9],before.Values[1],before.Annotative==AnnotativeStates.True);
+   if(linear&&d.DimensionText!=" ")gap=NativeABGap(gap,scale,before.Glyph,before.Values[9],before.Values[1],before.Annotative==AnnotativeStates.True);
+   // Only normalize native linear dimensions with a known graphic scale.
+   // DIMLFAC is deliberately never changed: it is a measurement multiplier.
+   bool normalize=known&&!DimNear(scale,1);
+   double k=normalize?scale:1;
+   bool extend=known&&bothTicks&&before.Values[3]>0&&(before.Tick>0||before.Arrow>0);
    bool gapChanged=!DimNear(gap,before.Values[6]);
-   if(changed||gapChanged){
+   if(changed||gapChanged||normalize||extend){
     if(!d.IsWriteEnabled)d.UpgradeOpen();
+    bool defaultText=d.UsingDefaultTextPosition;Point3d textPosition=d.TextPosition;
     if(changed)ApplyBoldTick(d,tr,d.Dimtxt);
-    if(gapChanged)d.Dimgap=gap;
+    if(normalize){
+     // Materialize all length-valued graphics in model units, not paper.
+     // Fixed-height font already specifies model height and must NOT scale.
+     d.Dimscale=1;
+     d.Dimtxt=before.Values[9]>0?before.Values[9]:before.Values[1]*k;
+     d.Dimexe=before.Values[3]*k;d.Dimexo=before.Values[4]*k;
+     d.Dimdle=before.Values[5]*k;d.Dimdli=before.Values[7]*k;
+     d.Dimcen=before.Values[8]*k;d.Dimfxlen=before.Values[10]*k;
+     d.Dimasz*=k;d.Dimtsz*=k;
+     before.Values[0]=1;before.Values[1]=d.Dimtxt;
+     foreach(int index in new[]{3,4,5,7,8,10})before.Values[index]*=k;
+     before.Tick*=k;before.Arrow*=k;
+    }
+    d.Dimgap=gap*k;before.Values[6]=gap*k;
+    if(extend){
+     // DIMDLE = DIMEXE, measured from the tick intersection on each axis.
+     // For the custom tick, add its overhang to the arrow definition itself.
+     double extension=d.Dimexe;
+     d.Dimdle=extension;before.Values[5]=extension;
+     if(d.Dimasz>0&&d.Dimtsz==0){
+      var id=NativeABExtendedTick(d.Database,tr,extension/d.Dimasz);
+      using(var data=d.GetDimstyleData()){
+       data.Dimsah=false;data.Dimblk=id;d.SetDimstyleData(data);
+      }
+      // Source style assignment must not modify the approved measured scale.
+      d.Dimlfac=before.Values[2];
+     }
+    }
+    if(!defaultText){d.TextPosition=textPosition;d.UsingDefaultTextPosition=false;}
     d.RecomputeDimensionBlock(true);
    }
-   // Only the explicitly approved text gap and tick may differ.
-   before.Values[6]=gap;
-   var verified=changed||gapChanged?AssertNativeABDim(d,tr,before,changed):before;
+   var verified=changed||gapChanged||normalize||extend?AssertNativeABDim(d,tr,before,changed):before;
    stats.DimNormalized++;
    return verified;
   }
@@ -924,10 +994,8 @@ namespace CadSheetExport {
       double gapExpected=0.25*(before.Glyph>0?before.Glyph:2.5*scale)/scale;
       gapExpected=Math.Max(0.05,gapExpected);
       PreserveNativeABDim(d,tr,new EditStats());
-      before.Values[6]=gapExpected;
-      AssertNativeABDim(d,tr,before,true);
-      if(!DimNear(d.Dimgap,gapExpected)||!DimNear(d.Dimscale,scale)||!DimNear(d.Dimtxt,2.5)||!DimNear(d.Dimlfac,0.5)||
-       !DimNear(d.Dimasz,1.25)||!ArrowSignature(d,tr).Contains(BoldTickName))
+      if(!DimNear(d.Dimgap,gapExpected*scale)||!DimNear(d.Dimscale,1)||!DimNear(d.Dimtxt,2.5*scale)||!DimNear(d.Dimlfac,0.5)||
+       !DimNear(d.Dimasz,1.25*scale)||!DimNear(d.Dimdle,d.Dimexe)||!ArrowSignature(d,tr).Contains("_AB_EXT_"))
        throw new System.Exception("AB preserved native DIM fixture failed "+scale);
      }
      // Actual fixed-height style fixture, not just scalar arithmetic.
@@ -942,19 +1010,19 @@ namespace CadSheetExport {
       ms.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
       using(var data=d.GetDimstyleData()){data.Dimtxsty=fontId;d.SetDimstyleData(data);}
       d.Annotative=AnnotativeStates.False;d.Dimscale=304.8;d.Dimtxt=255.065;d.Dimlfac=1;
-      d.Dimtsz=0.393701;d.Dimgap=0.0328084;d.Dimtad=1;
+      d.Dimtsz=0.393701;d.Dimexe=0.393701;d.Dimgap=0.0328084;d.Dimtad=1;
       d.UsingDefaultTextPosition=true;d.RecomputeDimensionBlock(true);
       var before=CaptureNativeABDim(d,tr);
       PreserveNativeABDim(d,tr,new EditStats());
       double distance=Math.Abs((d.TextPosition-d.DimLinePoint).DotProduct(normal));
-      if(!DimNear(d.Dimgap*304.8,62.5)||!DimNear(d.Dimscale,304.8)||!DimNear(d.Dimtxt,255.065)||
+      if(!DimNear(d.Dimgap,62.5)||!DimNear(d.Dimscale,1)||!DimNear(d.Dimtxt,250)||!DimNear(d.Dimdle,d.Dimexe)||!DimNear(d.Dimexe,0.393701*304.8)||
          !DimNear(RawDimLength(d).Value,1200)||distance>1000)
        throw new System.Exception("AB real reported-scale DIM position fixture failed | distance="+DimNum(distance));
      }
      tr.Abort();
     }});
    }
-   say("PASS: A/B native DIM styles, fixed-height 250 / scale 304.8 DIMGAP regression, measurement and bold ticks");
+   say("PASS: A/B unit overall scale, fixed-height 250 / scale 304.8 gap regression, preserved measurement factor and equal tick extensions");
   }
  }
 }
