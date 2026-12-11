@@ -42,7 +42,7 @@ $p=One $p 'Viewports=viewIds,ViewportStates=snapshots,Entities=paperIds.Count+1'
 $p=One $p 'snapshot.Apply(vp);' 'say("ACTIVE VP APPLY "+l.LayoutName+" | "+vp.Handle+" | current="+LayoutManager.Current.CurrentLayout);snapshot.Apply(vp);'
 # Set display mode back to Model after all viewport registrations are complete.
 # Do not return to a paper tab until saved; the recipient may open any layout.
-$p=One $p 'expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));target.SaveAs(temp,v);}' 'expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));InDb(target,()=>LayoutManager.Current.CurrentLayout="Model");target.SaveAs(temp,v);}'
+$p=One $p 'expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));target.SaveAs(temp,v);}' 'expectedViewports.AddRange(parts.SelectMany(x=>x.ViewportStates));InDb(target,()=>LayoutManager.Current.CurrentLayout="Model");say("AB B SAVE BEGIN | "+temp);target.SaveAs(temp,v);say("AB B SAVE OK | "+temp);}'
 $anchor='  static void MergeActive(List<SheetItem> sheets,string path,DwgVersion v,Action<string> say=null){'
 $engine=@'
   static ObjectId MapViewportSymbol(Database src,ObjectId owner,ObjectId old,Dictionary<ObjectId,ObjectId> pairs){
@@ -126,7 +126,7 @@ $engine=@'
    say("ACTIVE LAYOUT PARENT REOPEN BEGIN | "+path);
    using(var verify=Open(path)){
     say("ACTIVE LAYOUT PARENT ISOLATION BEGIN");
-    VerifyModelIsolation(verify);
+    VerifyNativeLayoutIsolation(verify,say);
     say("ACTIVE LAYOUT PARENT ISOLATION OK");
     var names=Layouts(verify,true);
     if(names.Count!=sheets.Count||sheets.Any(s=>!names.Contains(s.Layout,StringComparer.OrdinalIgnoreCase)))throw new System.Exception("Active Layout output count mismatch.");
