@@ -77,32 +77,6 @@ namespace CadSheetExport {
    return Math.Abs(x.DotProduct(y))<=tol&&Math.Abs(x.DotProduct(z))<=tol&&
           Math.Abs(y.DotProduct(z))<=tol&&x.CrossProduct(y).DotProduct(z)>0;
   }
-  static bool NativeABScaleRejected(Autodesk.AutoCAD.Runtime.Exception ex){
-   return ex.ErrorStatus.ToString().IndexOf("CannotScaleNonUniformly",StringComparison.OrdinalIgnoreCase)>=0;
-  }
-  static bool TryExpandNativeABBlock(Database db,BlockTableRecord ms,BlockReference br,EditStats stats,Action<string> say,out List<ObjectId> children){
-   children=null;
-   string label=br.Handle.ToString()+" | "+br.Name;
-   ObjectId modelId=ms.ObjectId,blockId=br.ObjectId;
-   // A separate nested transaction is essential: DeepCloneObjects may have
-   // appended several children before a later TransformBy rejects the scale.
-   // Abort only this expansion, including its clones; never erase a source
-   // INSERT or continue with partly transformed children.
-   try{
-    using(var attempt=db.TransactionManager.StartTransaction()){
-     var model=(BlockTableRecord)attempt.GetObject(modelId,OpenMode.ForWrite);
-     var source=(BlockReference)attempt.GetObject(blockId,OpenMode.ForWrite);
-     var local=new EditStats();
-     var expanded=ExpandEditBlock(db,attempt,model,source,local,true);
-     attempt.Commit();
-     children=expanded;stats.Expanded+=local.Expanded;
-    }
-    return true;
-   }catch(Autodesk.AutoCAD.Runtime.Exception ex) when(NativeABScaleRejected(ex)){
-    say("AB RETAIN TRANSFORM REJECTED | "+label+" | "+ex.ErrorStatus+" | atomic expansion rolled back");
-    return false;
-   }
-  }
   static bool RetainNativeABBlock(BlockReference br,Transaction tr,Action<string> say){
    var b=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
    if(b.IsFromExternalReference||b.IsFromOverlayReference){say("AB RETAIN XREF | "+br.Handle+" | "+b.Name);return true;}
@@ -117,10 +91,10 @@ namespace CadSheetExport {
    }
    return false;
   }
-  static void NativeABEntity(Database db,Transaction tr,BlockTableRecord ms,ObjectId id,List<NativeView> views,EditStats stats,Action<string> say,int depth){
+  static void NativeABEntity(Database db,Transaction tr,BlockTableRecord ms,ObjectId id,List<NativeView> views,EditStats stats,Action<string> say,int depth,bool preserveBlocks=false){
    var e=EditEntity(tr,id,OpenMode.ForWrite);
    if(e==null)throw new System.Exception("Layout model entity missing");
-   if(e is BlockReference br&&!RetainNativeABBlock(br,tr,say)){
+   if(!preserveBlocks&&e is BlockReference br&&!RetainNativeABBlock(br,tr,say)){
     // Keep invisible/off/frozen source content, but never make a hidden
     // wrapper's children visible by expanding it.
     var parentLayer=(LayerTableRecord)tr.GetObject(br.LayerId,OpenMode.ForRead);
@@ -128,15 +102,16 @@ namespace CadSheetExport {
     if(depth>=32){
      say("AB RETAIN DEEP BLOCK | "+br.Handle+" | depth="+depth);
     }else if(br.Visible&&!parentLayer.IsOff&&!parentLayer.IsFrozen&&!frozenInView){
+     // Never continue in the same database after a failed DeepCloneObjects
+     // or TransformBy. The entire candidate is disposable.
+     string label=br.Handle.ToString()+" | "+br.Name;
      List<ObjectId> children;
-     if(TryExpandNativeABBlock(db,ms,br,stats,say,out children)){
-      foreach(var child in children)NativeABEntity(db,tr,ms,child,views,stats,say,depth+1);
-      return;
+     try{children=ExpandEditBlock(db,tr,ms,br,stats,true);}
+     catch(Autodesk.AutoCAD.Runtime.Exception ex){
+      throw new System.Exception("AB expansion rejected | "+label+" | "+ex.ErrorStatus,ex);
      }
-     // The failed nested transaction has already rolled back; reacquire
-     // the original entity in the owning transaction before retaining it.
-     e=EditEntity(tr,id,OpenMode.ForWrite);
-     if(e==null||e.IsErased)throw new System.Exception("Native AB rollback lost original block: "+id);
+     foreach(var child in children)NativeABEntity(db,tr,ms,child,views,stats,say,depth+1);
+     return;
     }else say("AB RETAIN HIDDEN/FROZEN BLOCK | "+br.Handle+" | layer="+br.Layer);
    }
    if(e is Dimension d&&EditVisible(d,tr)){
@@ -147,50 +122,116 @@ namespace CadSheetExport {
    RepairEditableRaster(e,tr);
    stats.Kept++;stats.Order.Add(id);
   }
-  static void PrepareEditableLayoutFile(string path,string layoutName,DwgVersion version,Action<string> say){
-   string temp=Path.Combine(Path.GetDirectoryName(path),"AB"+Guid.NewGuid().ToString("N").Substring(0,10)+".dwg");
+  sealed class NativeABInventory {
+   public Dictionary<string,string> Model,Paper;
+  }
+  static Dictionary<string,string> NativeABHandles(IEnumerable<ObjectId> ids,Transaction tr,bool planned=false){
+   var result=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+   foreach(var id in ids){
+    if(id.IsNull)throw new System.Exception("AB inventory contains null ID");
+    if(id.IsErased){if(planned)throw new System.Exception("AB planned entity erased | "+id.Handle);continue;}
+    var e=EditEntity(tr,id,OpenMode.ForRead);
+    if(e==null)throw new System.Exception("AB inventory contains non-entity | "+id.Handle);
+    string h=e.Handle.ToString();
+    if(result.ContainsKey(h))throw new System.Exception("AB duplicate entity handle | "+h);
+    result.Add(h,e.GetType().FullName);
+   }
+   return result;
+  }
+  static void NativeABAssertInventory(Dictionary<string,string> expected,Dictionary<string,string> actual,string stage){
+   var missing=expected.Keys.Where(k=>!actual.ContainsKey(k)).ToArray();
+   var extra=actual.Keys.Where(k=>!expected.ContainsKey(k)).ToArray();
+   var changed=expected.Keys.Where(k=>actual.ContainsKey(k)&&expected[k]!=actual[k]).ToArray();
+   if(missing.Length!=0||extra.Length!=0||changed.Length!=0)
+    throw new System.Exception("AB inventory mismatch | "+stage+" | expected="+expected.Count+" | actual="+actual.Count+
+     " | missing="+missing.Length+" ["+string.Join(",",missing.Take(12))+"] | extra="+extra.Length+" ["+string.Join(",",extra.Take(12))+"] | type changed="+changed.Length+" ["+string.Join(",",changed.Take(12))+"]");
+  }
+  static NativeABInventory NativeABReadInventory(string path,string layoutName){
+   using(var db=Open(path))using(var tr=db.TransactionManager.StartTransaction()){
+    var ld=(DBDictionary)tr.GetObject(db.LayoutDictionaryId,OpenMode.ForRead);
+    if(!ld.Contains(layoutName))throw new System.Exception("AB Layout not found on reopen | "+layoutName);
+    var l=(Layout)tr.GetObject(ld.GetAt(layoutName),OpenMode.ForRead);
+    var paper=(BlockTableRecord)tr.GetObject(l.BlockTableRecordId,OpenMode.ForRead);
+    var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+    var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
+    return new NativeABInventory{Model=NativeABHandles(ms.Cast<ObjectId>(),tr),Paper=NativeABHandles(paper.Cast<ObjectId>(),tr)};
+   }
+  }
+  static EditStats PrepareNativeABCandidate(string path,string temp,string layoutName,DwgVersion version,NativeABInventory original,bool preserveBlocks,Action<string> say){
    var stats=new EditStats{Sheet=layoutName};
-   try{
-    using(var db=Open(path)){
-     InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
-      var ld=(DBDictionary)tr.GetObject(db.LayoutDictionaryId,OpenMode.ForRead);
-      if(!ld.Contains(layoutName))throw new System.Exception("Layout not found: "+layoutName);
-      var layout=(Layout)tr.GetObject(ld.GetAt(layoutName),OpenMode.ForRead);
-      var paper=(BlockTableRecord)tr.GetObject(layout.BlockTableRecordId,OpenMode.ForRead);
-      var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
-      var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
-      var views=new List<NativeView>();
-      var primary=layout.GetViewports();ObjectId overall=primary.Count>0?primary[0]:ObjectId.Null;
-      double unit=PaperMmPerUnit(layout);
-      foreach(ObjectId id in paper){
-       var vp=tr.GetObject(id,OpenMode.ForRead) as Viewport;
-       if(vp!=null&&id!=overall&&vp.Number!=1&&vp.Height>0&&vp.ViewHeight>0)views.Add(new NativeView{Vp=vp,PaperMmPerModelUnit=unit*vp.Height/vp.ViewHeight,Frozen=new HashSet<ObjectId>(vp.GetFrozenLayers().Cast<ObjectId>())});
-      }
-      foreach(ObjectId id in EditDrawOrder(ms,tr))NativeABEntity(db,tr,ms,id,views,stats,say,0);
-      if(stats.Order.Count>0){
-       var order=(DrawOrderTable)tr.GetObject(ms.DrawOrderTableId,OpenMode.ForWrite);
-       order.SetRelativeDrawOrder(new ObjectIdCollection(stats.Order.ToArray()));
-      }
-      // Paper-space DIM already measures in the source Layout's units.
-      // Do not alter plot settings, title blocks or floating viewport entities.
-      foreach(ObjectId id in paper){
-       var d=tr.GetObject(id,OpenMode.ForRead) as Dimension;
-       if(d!=null){if(!d.IsWriteEnabled)d.UpgradeOpen();NormalizeLayoutDimension(d,tr,unit,stats);}
-      }
-      tr.Commit();
-     }});
-     db.SaveAs(temp,version);
-    }
-    using(var check=Open(temp))using(var tr=check.TransactionManager.StartTransaction()){
-     var bt=(BlockTable)tr.GetObject(check.BlockTableId,OpenMode.ForRead);
-     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
-     if(ms.Cast<ObjectId>().Count()!=stats.Order.Count)throw new System.Exception("Editable Layout model count changed on reopen");
-     var ld=(DBDictionary)tr.GetObject(check.LayoutDictionaryId,OpenMode.ForRead);
-     if(!ld.Contains(layoutName))throw new System.Exception("Editable Layout lost its paper tab");
-    }
-    File.Replace(temp,path,null);
-    say("AB EDITABLE SOURCE | "+layoutName+" | direct model="+stats.Order.Count+" | expanded="+stats.Expanded+" | normalized dims="+stats.DimNormalized);
-   }finally{if(File.Exists(temp))File.Delete(temp);}
+   Dictionary<string,string> expected=null;
+   using(var db=Open(path)){
+    InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+     var ld=(DBDictionary)tr.GetObject(db.LayoutDictionaryId,OpenMode.ForRead);
+     if(!ld.Contains(layoutName))throw new System.Exception("Layout not found: "+layoutName);
+     var layout=(Layout)tr.GetObject(ld.GetAt(layoutName),OpenMode.ForRead);
+     var paper=(BlockTableRecord)tr.GetObject(layout.BlockTableRecordId,OpenMode.ForRead);
+     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+     var views=new List<NativeView>();
+     var primary=layout.GetViewports();ObjectId overall=primary.Count>0?primary[0]:ObjectId.Null;
+     double unit=PaperMmPerUnit(layout);
+     foreach(ObjectId id in paper){
+      var vp=tr.GetObject(id,OpenMode.ForRead) as Viewport;
+      if(vp!=null&&id!=overall&&vp.Number!=1&&vp.Height>0&&vp.ViewHeight>0)views.Add(new NativeView{Vp=vp,PaperMmPerModelUnit=unit*vp.Height/vp.ViewHeight,Frozen=new HashSet<ObjectId>(vp.GetFrozenLayers().Cast<ObjectId>())});
+     }
+     foreach(ObjectId id in EditDrawOrder(ms,tr))NativeABEntity(db,tr,ms,id,views,stats,say,0,preserveBlocks);
+     expected=NativeABHandles(stats.Order,tr,true);
+     NativeABAssertInventory(expected,NativeABHandles(ms.Cast<ObjectId>(),tr),"before save model");
+     if(preserveBlocks)NativeABAssertInventory(original.Model,expected,"safe retry original model");
+     if(stats.Order.Count>0){
+      var order=(DrawOrderTable)tr.GetObject(ms.DrawOrderTableId,OpenMode.ForWrite);
+      order.SetRelativeDrawOrder(new ObjectIdCollection(stats.Order.ToArray()));
+     }
+     foreach(ObjectId id in paper){
+      var d=tr.GetObject(id,OpenMode.ForRead) as Dimension;
+      if(d!=null){if(!d.IsWriteEnabled)d.UpgradeOpen();NormalizeLayoutDimension(d,tr,unit,stats);}
+     }
+     NativeABAssertInventory(original.Paper,NativeABHandles(paper.Cast<ObjectId>(),tr),"before save paper");
+     tr.Commit();
+    }});
+    db.SaveAs(temp,version);
+   }
+   var reopened=NativeABReadInventory(temp,layoutName);
+   NativeABAssertInventory(expected,reopened.Model,"reopen model");
+   NativeABAssertInventory(original.Paper,reopened.Paper,"reopen paper");
+   return stats;
+  }
+  static bool NativeABRecoverable(System.Exception ex){
+   // Optional CAD edits/validation may fail; do not hide disk/permission
+   // failures or attempt to continue after a fatal CLR exception.
+   return ex is Autodesk.AutoCAD.Runtime.Exception||ex.GetType()==typeof(System.Exception)||
+    ex is InvalidOperationException||ex is ArgumentException||ex is NotSupportedException;
+  }
+  static void PrepareEditableLayoutFile(string path,string layoutName,DwgVersion version,Action<string> say,Action<int> testReject=null){
+   // Source is the already packed/normalized DWG. Never write to it until
+   // a candidate has independently reopened and passed exact ID checks.
+   var original=NativeABReadInventory(path,layoutName);
+   for(int attempt=0;attempt<2;attempt++){
+    bool preserveBlocks=attempt==1;
+    string temp=Path.Combine(Path.GetDirectoryName(path),"AB"+Guid.NewGuid().ToString("N").Substring(0,10)+".dwg");
+    try{
+     EditStats stats;
+     try{
+      stats=PrepareNativeABCandidate(path,temp,layoutName,version,original,preserveBlocks,say);
+      if(testReject!=null)testReject(attempt);
+     }catch(System.Exception ex) when(NativeABRecoverable(ex)){
+      say("AB CANDIDATE DISCARDED | "+layoutName+" | attempt="+(attempt+1)+" | "+ex);
+      continue;
+     }
+     // Publication errors are not caught by the optional-edit fallback.
+     File.Replace(temp,path,null);
+     if(preserveBlocks)say("AB SAFE SOURCE | "+layoutName+" | retained original model blocks; direct DIM normalization only");
+     say("AB EDITABLE SOURCE | "+layoutName+" | direct model="+stats.Order.Count+" | expanded="+stats.Expanded+" | normalized dims="+stats.DimNormalized);
+     return;
+    }finally{if(File.Exists(temp))File.Delete(temp);}
+   }
+   // Both candidates were rejected. The source file was never replaced.
+   // Check it again, keep it unchanged and allow normal link/export checks.
+   var verified=NativeABReadInventory(path,layoutName);
+   NativeABAssertInventory(original.Model,verified.Model,"original fallback model");
+   NativeABAssertInventory(original.Paper,verified.Paper,"original fallback paper");
+   say("AB SAFE SOURCE | "+layoutName+" | packed normalized DWG kept unchanged; optional editable conversion skipped");
   }
   sealed class NativeABGroup {
    public string Name;
@@ -355,8 +396,55 @@ namespace CadSheetExport {
    }
    say("PASS: A/B affine nested INSERT, reflected INSERT and ordinary editable sibling fixture");
   }
+  static void NativeABRecoveryProbe(Action<string> say){
+   string folder=Path.Combine(Path.GetTempPath(),"AP_AB_RECOVERY_"+Guid.NewGuid().ToString("N"));
+   Directory.CreateDirectory(folder);
+   string path=Path.Combine(folder,"source.dwg"),layoutName=null;
+   try{
+    using(var db=new Database(true,true)){
+     InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+      var ld=(DBDictionary)tr.GetObject(db.LayoutDictionaryId,OpenMode.ForRead);
+      foreach(DBDictionaryEntry entry in ld){
+       var l=(Layout)tr.GetObject(entry.Value,OpenMode.ForRead);
+       if(!l.ModelType){layoutName=l.LayoutName;break;}
+      }
+      if(layoutName==null)throw new System.Exception("AB recovery fixture missing paper layout");
+      var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForWrite);
+      var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+      var block=new BlockTableRecord{Name="AP_AB_RECOVERY_BLOCK",Origin=Point3d.Origin};
+      var bid=bt.Add(block);tr.AddNewlyCreatedDBObject(block,true);
+      var line=new Line(Point3d.Origin,new Point3d(50,10,0));
+      block.AppendEntity(line);tr.AddNewlyCreatedDBObject(line,true);
+      var insert=new BlockReference(new Point3d(100,200,0),bid);
+      ms.AppendEntity(insert);tr.AddNewlyCreatedDBObject(insert,true);
+      tr.Commit();
+     }});
+     db.SaveAs(path,DwgVersion.AC1032);
+    }
+    var before=NativeABReadInventory(path,layoutName);
+    int calls=0;
+    PrepareEditableLayoutFile(path,layoutName,DwgVersion.AC1032,say,n=>{
+     calls++;
+     if(n==0)throw new System.Exception("TEST injected rejection after editable candidate reopen");
+    });
+    if(calls!=2)throw new System.Exception("AB safe retry not executed");
+    var safe=NativeABReadInventory(path,layoutName);
+    NativeABAssertInventory(before.Model,safe.Model,"fixture retained INSERT");
+    NativeABAssertInventory(before.Paper,safe.Paper,"fixture retained paper");
+    byte[] bytes=File.ReadAllBytes(path);
+    calls=0;
+    PrepareEditableLayoutFile(path,layoutName,DwgVersion.AC1032,say,n=>{
+     calls++;throw new System.Exception("TEST injected rejection of both candidates");
+    });
+    if(calls!=2||!bytes.SequenceEqual(File.ReadAllBytes(path)))throw new System.Exception("AB original fallback modified source bytes");
+    var final=NativeABReadInventory(path,layoutName);
+    NativeABAssertInventory(safe.Model,final.Model,"fixture original fallback");
+    say("PASS: A/B save-reopen rejection, fresh-database safe retry and byte-identical original fallback");
+   }finally{Directory.Delete(folder,true);}
+  }
   static void NativeABDimProbe(Action<string> say){
    NativeABAffineProbe(say);
+   NativeABRecoveryProbe(say);
    using(var db=new Database(true,true)){
     InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
      var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
