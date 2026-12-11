@@ -381,16 +381,19 @@ namespace CadSheetExport {
      say("AB B DIRECT MODEL "+(i+1)+"/"+parts.Count+" | "+g.Name+" | entities="+g.Order.Count+" | layers="+g.Layers.Count+" | registered layer properties verified");
     }
     if(owners.Count!=0)throw new System.Exception("Unmatched Model B wrapper");
-    var desired=groups.SelectMany(g=>g.Order).ToArray();
-    if(desired.Length>0){
-     var order=(DrawOrderTable)tr.GetObject(ms.DrawOrderTableId,OpenMode.ForWrite);
-     order.SetRelativeDrawOrder(new ObjectIdCollection(desired));
-    }
+    say("AB B EXPANSION COMMIT BEGIN | entities="+groups.Sum(g=>g.Order.Count));
     tr.Commit();
    }});
+   say("AB B EXPANSION COMMIT OK");
+   // Sheet envelopes are disjoint; cross-sheet stacking order has no
+   // graphical meaning. Scan once and repair only incorrect local order.
+   // Avoid one unconditional native sort of hundreds of thousands of IDs.
+   InDb(db,()=>FixSheetDrawOrder(db,groups.Select(g=>g.Order).ToList(),say));
    var all=new HashSet<ObjectId>(groups.SelectMany(g=>g.Layers.Values));
+   say("AB B VIEWPORT ISOLATION BEGIN | sheets="+parts.Count+" | layers="+all.Count);
    for(int i=0;i<parts.Count;i++){
     int index=i;var g=groups[i];
+    say("AB B VIEWPORT ACTIVATE "+(i+1)+"/"+parts.Count+" | "+g.Name);
     InDb(db,()=>LayoutManager.Current.CurrentLayout=g.Name);
     using(var tr=db.TransactionManager.StartTransaction()){
      foreach(var snapshot in parts[index].ViewportStates){
@@ -406,9 +409,11 @@ namespace CadSheetExport {
       }
       add.ExceptWith(frozen);
       if(add.Count>0){
+       say("AB B VP FREEZE BEGIN | "+g.Name+" | "+vp.Handle+" | layers="+add.Count);
        bool locked=vp.Locked;vp.Locked=false;
        vp.FreezeLayersInViewport(new ObjectIdCollection(add.ToArray()).GetEnumerator());
        vp.Locked=locked;
+       say("AB B VP FREEZE OK | "+g.Name+" | "+vp.Handle);
       }
       var expected=new HashSet<string>(frozen.Concat(add).Select(x=>x.Handle.ToString()),StringComparer.OrdinalIgnoreCase);
       snapshot.ExpectedFrozenHandles=expected.ToArray();
@@ -418,12 +423,14 @@ namespace CadSheetExport {
     }
     say("AB B VIEWPORT ISOLATION "+(i+1)+"/"+parts.Count+" | "+g.Name);
    }
+   say("AB B VIEWPORT ISOLATION COMPLETE");
   }
-  static void VerifyNativeLayoutIsolation(Database db){
+  static void VerifyNativeLayoutIsolation(Database db,Action<string> say=null){
    using(var tr=db.TransactionManager.StartTransaction()){
     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
     var ranges=new Dictionary<string,Extents3d>(StringComparer.OrdinalIgnoreCase);
+    int count=0;
     foreach(ObjectId id in ms){
      var e=EditEntity(tr,id,OpenMode.ForRead);
      if(e==null||!e.Layer.StartsWith(NativeABLayerPrefix,StringComparison.Ordinal))throw new System.Exception("Model B entity lacks direct sheet layer ownership");
@@ -433,9 +440,11 @@ namespace CadSheetExport {
      Extents3d current;
      var ex=EditBounds(e);
      if(ranges.TryGetValue(group,out current)){current.AddExtents(ex);ranges[group]=current;}else ranges.Add(group,ex);
+     if(++count%10000==0&&say!=null)say("AB B REOPEN ISOLATION CHECK | entities="+count);
     }
     var sorted=ranges.Values.OrderBy(x=>x.MinPoint.X).ToList();
     for(int i=1;i<sorted.Count;i++)if(sorted[i].MinPoint.X<sorted[i-1].MaxPoint.X-1e-6)throw new System.Exception("Direct Model B sheet extents overlap");
+    if(say!=null)say("AB B REOPEN ISOLATION OK | entities="+count+" | groups="+ranges.Count);
    }
   }
   static void NativeABAffineProbe(Action<string> say){
