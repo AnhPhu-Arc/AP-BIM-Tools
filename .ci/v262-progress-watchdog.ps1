@@ -107,6 +107,9 @@ $new=@'
      string tail=TailLine(Path.Combine(work,"cad_process.log"));
      string workerPhase=TailLine(Path.Combine(work,"phase.txt"));
      bool heavy=workerPhase=="PROJECT / MERGE MODEL"&&new[]{"EDITABLE ORDER ","EDITABLE PURGE ","EDITABLE SAVE","EDITABLE REOPEN "}.Any(marker=>tail.Contains(marker));
+     // Model B parent may be reopening a large verified child DWG.
+     // Same bounded CPU-aware rule, without changing the Model C predicate.
+     heavy=heavy||(workerPhase=="MERGE LAYOUTS"&&new[]{"ACTIVE LAYOUT PARENT REOPEN BEGIN","ACTIVE LAYOUT PARENT ISOLATION BEGIN","AB B REOPEN ISOLATION CHECK"}.Any(marker=>tail.Contains(marker)));
      try{
       proc.Refresh();var cpu=proc.TotalProcessorTime;
       if(cpu-lastCpu>=TimeSpan.FromMilliseconds(100))lastCpuActive=clock.Elapsed;
