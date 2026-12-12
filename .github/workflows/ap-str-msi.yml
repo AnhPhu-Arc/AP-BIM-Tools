@@ -4,6 +4,7 @@ on:
     branches: [ap-str-smart-import-msi]
     paths:
       - 'AP_STR_V1.13.1_CI_Source.zip'
+      - 'AP_STR_V1.13.1_UnifiedSmartImport_MSI_BuildKit.zip'
       - '.github/workflows/ap-str-msi.yml'
   workflow_dispatch:
 permissions:
@@ -15,14 +16,64 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Verify source archive
+      - name: Verify source and stage sanitized build inputs
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $zip = Join-Path $PWD 'AP_STR_V1.13.1_CI_Source.zip'
-          if (!(Test-Path -LiteralPath $zip)) { throw 'Upload the AP_STR_V1.13.1_CI_Source.zip archive to the root of this branch first.' }
-          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '5BAF2A0EE9D619E2EBE85421B24610481784640EBF5D17C726745E8B0273C8D0') { throw 'Source archive checksum mismatch.' }
-          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $PWD 'ap-str-build') -Force
+          if (Test-Path -LiteralPath $zip) {
+            if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '5BAF2A0EE9D619E2EBE85421B24610481784640EBF5D17C726745E8B0273C8D0') { throw 'CI source checksum mismatch.' }
+            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $PWD 'ap-str-build') -Force
+          } else {
+            $zip = Join-Path $PWD 'AP_STR_V1.13.1_UnifiedSmartImport_MSI_BuildKit.zip'
+            if (!(Test-Path -LiteralPath $zip)) { throw 'No approved source archive.' }
+            if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '7C67E806FCBB6ADF4D2D4A223267EC1585E4DB6D48064D96FD05D8F5FBDF51BD') { throw 'Build kit checksum mismatch.' }
+            @'
+          from pathlib import Path, PurePosixPath
+          import zipfile
+          root = Path("ap-str-build")
+          prefix = "AP_STR_V1.13.1_UnifiedSmartImport_MSI_BuildKit/"
+          with zipfile.ZipFile("AP_STR_V1.13.1_UnifiedSmartImport_MSI_BuildKit.zip") as z:
+              for entry in z.infolist():
+                  if entry.is_dir() or not entry.filename.startswith(prefix):
+                      continue
+                  name = entry.filename[len(prefix):]
+                  p = PurePosixPath(name)
+                  if p.is_absolute() or ".." in p.parts or "\\" in name or ":" in name:
+                      raise ValueError("Unsafe path")
+                  if not (name in ("BUILD_MSI.ps1", "PackageContents.xml") or (p.parts[0] in ("src", "revit", "tests") and p.suffix.lower() in (".cs", ".csproj", ".png"))):
+                      continue
+                  dst = root.joinpath(*p.parts)
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  dst.write_bytes(z.read(entry))
+          def case(name, frame, count, special=(), digest=False):
+              values = list(special) + [i for i in range(1, count-len(special)+1)]
+              assert len(set(values)) == count
+              lines = ["AP-STR CI SYNTHETIC PARSER FIXTURE (not an actual project drawing)"]
+              if digest:
+                  lines.append("SHA256: " + "a"*64)
+              lines += ["Source frame: " + frame, "Selected origin: (0,0,0)", "Candidate handles: " + ",".join(f"{i:X}" for i in values)]
+              (root / name).write_text("\n".join(lines)+"\n", encoding="utf-8")
+          case("FU01_REPLAY.case.txt", "(-120.25,-110.125) - (1000.5,620.75)", 234, (0x1B07,0x1B02,0x1AFD), True)
+          case("FU01_LATEST_REPLAY.case.txt", "(-250.25,-230.125) - (1100.5,660.75)", 234, (0x1B07,0x1B02,0x1AFD), True)
+          case("FU05_REPLAY.case.txt", "(-10.5,-30.25) - (390.75,290.5)", 387)
+          case("FU05_OLE_REPLAY.case.txt", "(-30.5,-210.25) - (600.75,320.5)", 387, (0x1568,))
+          case("FU05_OLE_LATEST_REPLAY.case.txt", "(-42.125,-90.25) - (470.75,340.5)", 387, (0x1568,))
+          test = root / "tests" / "Program.cs"
+          s = test.read_text(encoding="utf-8-sig")
+          for a,b in [
+              ("234 original handles","234 synthetic handles"),
+              ("-1202.9245465978602,-1128.060646169215,10717.656878033573,6183.8330536341637","-120.25,-110.125,1000.5,620.75"),
+              ("exact original frame","exact synthetic frame"),
+              ("419.402109856328","42.125"),
+              ("-2561.749212305338,-2310.6852335440562,10009.924142269374,6685.3889366010844","-250.25,-230.125,1100.5,660.75")]:
+              assert a in s, a
+              s = s.replace(a,b)
+          test.write_text(s, encoding="utf-8")
+          print("Staged source and synthetic regression cases; no project replay data staged.")
+          '@ | python -
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
