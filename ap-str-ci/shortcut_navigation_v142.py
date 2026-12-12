@@ -105,7 +105,9 @@ edit("revit/NativeBrowser.cs",[
             if(item.Folder){OpenPlace(item.FullPath);return;}
             // A CAD double-click selects the file; Import remains explicit.
         }
+        Task<Tuple<string,bool>> pendingShortcutTarget;
         async void OpenShortcut(string link){
+            if(pendingShortcutTarget!=null&&!pendingShortcutTarget.IsCompleted){SetStatus("A shortcut is still being resolved. Browse another folder or try its direct path.");return;}
             int request=++navRequest;StopDriveLabels();
             SetStatus("Reading shortcut...");
             try{
@@ -114,7 +116,9 @@ edit("revit/NativeBrowser.cs",[
                     if(string.IsNullOrWhiteSpace(path))return Tuple.Create("",false);
                     return Tuple.Create(path,Directory.Exists(path));
                 });
+                pendingShortcutTarget=task;
                 if(await Task.WhenAny(task,Task.Delay(3500))!=task){
+                    task.ContinueWith(t=>{if(t.IsFaulted){var ignored=t.Exception;}},TaskScheduler.Default);
                     if(!IsDisposed&&!Disposing&&request==navRequest)SetStatus("Shortcut target unavailable or slow. Try its direct path.",true);
                     return;
                 }
@@ -163,7 +167,7 @@ edit("revit/NativeBrowser.cs",[
                 if(shortcutIconKeys.TryGetValue(choice.FullPath,out string cached)){row.ImageKey=cached;continue;}
                 if(shortcutIconKeys.Count>=256||pendingShortcutIcon!=null)break;
                 string path=choice.FullPath;
-                if(path.StartsWith(@"\\\\\\\\",StringComparison.Ordinal))continue;
+                if(path.StartsWith(new string((char)92,2),StringComparison.Ordinal))continue;
                 var task=Task.Run(()=>ShellBrowserIcon.Read(path,false,-1,true));
                 pendingShortcutIcon=task;
                 try{
