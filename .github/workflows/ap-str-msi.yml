@@ -19,7 +19,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Verify source and stage sanitized build inputs
         shell: pwsh
         run: |
@@ -98,7 +98,7 @@ jobs:
         run: |
           python ap-str-ci/native_formats_v140.py ap-str-build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: |
             6.0.x
@@ -129,14 +129,14 @@ jobs:
           if ($report.Coverage -ne 'FULL' -or $report.Targets.Count -ne 12) { throw 'Full target matrix not built.' }
           if ($msi.Length -lt 4096) { throw 'MSI output incomplete.' }
       - name: Publish installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AP_STR_V1.14.0_FULL_x64
           path: ap-str-build/MSI_OUTPUT/AP_STR_V1.14.0_FULL_x64.msi*
           if-no-files-found: error
       - name: Publish diagnostic logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AP_STR_V1.14.0_build_logs
           path: |
