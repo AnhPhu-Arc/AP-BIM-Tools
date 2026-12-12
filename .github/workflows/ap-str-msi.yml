@@ -8,6 +8,7 @@ on:
       - '.github/workflows/ap-str-msi.yml'
       - 'ap-str-ci/native_browser_v132.py'
       - 'ap-str-ci/bounded_browser_v133.py'
+      - 'ap-str-ci/icon_lifetime_v134.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -86,12 +87,25 @@ jobs:
         run: |
           python ap-str-ci/bounded_browser_v133.py ap-str-build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply V1.13.4 icon lifetime hotfix
+        shell: pwsh
+        run: |
+          python ap-str-ci/icon_lifetime_v134.py ap-str-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
             6.0.x
             8.0.x
             10.0.x
+      - name: Run Windows WinForms icon lifecycle smoke test
+        shell: pwsh
+        working-directory: ap-str-build
+        run: |
+          dotnet build ui-smoke/BrowserSmoke.csproj -c Release -o ui-smoke-output --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\ui-smoke-output\APX.BrowserSmoke.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install WiX 4
         shell: pwsh
         run: |
@@ -104,21 +118,21 @@ jobs:
         run: |
           & .\BUILD_MSI.ps1 -RequireAll -UseNuGet
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $msi = Get-Item 'MSI_OUTPUT\AP_STR_V1.13.3_FULL_x64.msi' -ErrorAction Stop
+          $msi = Get-Item 'MSI_OUTPUT\AP_STR_V1.13.4_FULL_x64.msi' -ErrorAction Stop
           $report = Get-Content -Raw ($msi.FullName + '.json') | ConvertFrom-Json
           if ($report.Coverage -ne 'FULL' -or $report.Targets.Count -ne 12) { throw 'Full target matrix not built.' }
           if ($msi.Length -lt 4096) { throw 'MSI output incomplete.' }
       - name: Publish installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AP_STR_V1.13.3_FULL_x64
-          path: ap-str-build/MSI_OUTPUT/AP_STR_V1.13.3_FULL_x64.msi*
+          name: AP_STR_V1.13.4_FULL_x64
+          path: ap-str-build/MSI_OUTPUT/AP_STR_V1.13.4_FULL_x64.msi*
           if-no-files-found: error
       - name: Publish diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AP_STR_V1.13.3_build_logs
+          name: AP_STR_V1.13.4_build_logs
           path: |
             ap-str-build/msi-build/**/BUILD_MSI.log
             ap-str-build/msi-build/**/BUILD_REPORT.json
