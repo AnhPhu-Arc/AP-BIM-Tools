@@ -20,10 +20,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.110'
 
@@ -103,14 +103,14 @@ jobs:
           if (!(Test-Path '.\output\AP-BIM-Tools-2.3.0.msi')) { throw 'Expected MSI was not created.' }
 
       - name: Upload installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AP-BIM-Tools-2.3.0-MSI
           path: output/AP-BIM-Tools-2.3.0.msi
           if-no-files-found: error
 
       - name: Upload Revit publish folders
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AP-BIM-Tools-2.3.0-Publish
           path: source/AP.BimTools/bin/publish/**
