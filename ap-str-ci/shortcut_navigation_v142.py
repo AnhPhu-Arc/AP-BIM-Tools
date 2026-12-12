@@ -130,7 +130,6 @@ edit("revit/NativeBrowser.cs",[
         }'''),
 ('AddIcon("file","file.unknown",false);','AddIcon("file","file.unknown",false);\n            AddIcon("shortcut","shortcut.lnk",false);'),
 ('if(x.Drive)return "drive";if(x.Folder)return "folder";','if(x.FullPath=="@drives")return "pc";if(x.FullPath=="@network")return "network";if(x.Shortcut)return "shortcut";if(x.Drive)return "drive";if(x.Folder)return "folder";'),
-('if(path=="@network"){folderBox.Text=', 'if(path=="@network"){folderBox.Text='),
 ('x.Drive?"Drive":x.Folder?"File folder":(CadFormatPolicy.Find(x.FullPath)?.Name??"File")','x.Shortcut?"Shortcut":x.Drive?"Drive":x.Folder?"File folder":(CadFormatPolicy.Find(x.FullPath)?.Name??"File")'),
 ('path=Path.GetFullPath(path);\n                folder=path;','path=Path.GetFullPath(path);RecordLocation(path);\n                folder=path;'),
 ('var dwgs=Directory.EnumerateFiles(path).Where(x=>CadFormatPolicy.Matches(x,filter,supportedFormats)&&(filter==CadFormatPolicy.All||!FileBrowserPolicy.IsTemporaryDwg(x))).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase).Select(x=>new FileChoice{FullPath=x});\n                    return dirs.Concat(dwgs).ToArray();','''var dwgs=Directory.EnumerateFiles(path).Where(x=>BrowserShortcut.IsLink(x)||(CadFormatPolicy.Matches(x,filter,supportedFormats)&&(filter==CadFormatPolicy.All||!FileBrowserPolicy.IsTemporaryDwg(x)))).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase).Select(x=>new FileChoice{FullPath=x,Shortcut=BrowserShortcut.IsLink(x),DisplayTitle=BrowserShortcut.IsLink(x)?Path.GetFileNameWithoutExtension(x):null});
@@ -145,6 +144,49 @@ edit("revit/NativeBrowser.cs",[
                     return entries.ToArray();'''),
 ('int request=++navRequest;StopDriveLabels();drivesMode=true;','int request=++navRequest;StopDriveLabels();RecordLocation("@drives");drivesMode=true;'),
 ('browserResourcesDisposed=true;navRequest++;StopDriveLabels();','browserResourcesDisposed=true;navRequest++;StopDriveLabels();if(mouseNavigation!=null){WF.Application.RemoveMessageFilter(mouseNavigation);mouseNavigation=null;}')
+])
+edit("revit/BrowserIcons.cs",[
+('internal static Drawing.Icon Read(string path,bool dir,int stock){','internal static Drawing.Icon Read(string path,bool dir,int stock,bool realShortcut=false){'),
+('0x111);handle=info.Icon;','realShortcut?0x101u:0x111u);handle=info.Icon;')
+])
+edit("revit/NativeBrowser.cs",[
+('bool replayHistory;','''bool replayHistory;
+        readonly Dictionary<string,string> shortcutIconKeys=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        Task<Drawing.Icon> pendingShortcutIcon;
+        int nextShortcutIcon;
+        async void RefreshShortcutIcons(int request){
+            // Render all rows first; slow shell handlers must not delay navigation.
+            var links=files.Items.Cast<WF.ListViewItem>().Where(r=>r.Tag is FileChoice x&&x.Shortcut).Take(64).ToArray();
+            foreach(var row in links){
+                if(IsDisposed||Disposing||request!=navRequest)return;
+                var choice=(FileChoice)row.Tag;
+                if(shortcutIconKeys.TryGetValue(choice.FullPath,out string cached)){row.ImageKey=cached;continue;}
+                if(shortcutIconKeys.Count>=256||pendingShortcutIcon!=null)break;
+                string path=choice.FullPath;
+                if(path.StartsWith(@"\\\\\\\\",StringComparison.Ordinal))continue;
+                var task=Task.Run(()=>ShellBrowserIcon.Read(path,false,-1,true));
+                pendingShortcutIcon=task;
+                try{
+                    if(await Task.WhenAny(task,Task.Delay(750))!=task){
+                        // Do not start another native lookup until this one completes.
+                        // A late result is never applied to a disposed form.
+                        task.ContinueWith(t=>{
+                            if(t.Status==TaskStatus.RanToCompletion)t.Result.Dispose();
+                            else if(t.IsFaulted){var ignored=t.Exception;}
+                        },TaskScheduler.Default);
+                        break;
+                    }
+                    var icon=await task;
+                    if(IsDisposed||Disposing||request!=navRequest){icon.Dispose();return;}
+                    string key="shortcut-"+(++nextShortcutIcon);
+                    browserIconStore.Add(key,icon);
+                    shortcutIconKeys[path]=key;row.ImageKey=key;
+                }catch{}
+                finally{if(task.IsCompleted)pendingShortcutIcon=null;}
+            }
+        }'''),
+('PresentFiles(items,selectFile);','PresentFiles(items,selectFile);RefreshShortcutIcons(request);'),
+('if(shortcutIconKeys.Count>=256||pendingShortcutIcon!=null)break;','if(pendingShortcutIcon!=null&&pendingShortcutIcon.IsCompleted)pendingShortcutIcon=null;\n                if(shortcutIconKeys.Count>=256||pendingShortcutIcon!=null)break;')
 ])
 edit("revit/BoundedBrowserLayout.cs",[
 ('protected override void OnShown(EventArgs e){FitBrowserToMonitor(true);base.OnShown(e);}','protected override void OnShown(EventArgs e){FitBrowserToMonitor(true);mouseNavigation=new BrowserMouseFilter(this,MoveHistory);WF.Application.AddMessageFilter(mouseNavigation);base.OnShown(e);}')
