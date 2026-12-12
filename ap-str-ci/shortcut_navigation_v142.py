@@ -182,7 +182,7 @@ edit("revit/NativeBrowser.cs",[
                     browserIconStore.Add(key,icon);
                     shortcutIconKeys[path]=key;row.ImageKey=key;
                 }catch{}
-                finally{if(task.IsCompleted)pendingShortcutIcon=null;}
+                finally{if(task.IsCompleted&&ReferenceEquals(pendingShortcutIcon,task))pendingShortcutIcon=null;}
             }
         }'''),
 ('PresentFiles(items,selectFile);','PresentFiles(items,selectFile);RefreshShortcutIcons(request);'),
