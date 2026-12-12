@@ -147,7 +147,7 @@ edit("revit/ImportSettings.cs",[
 ('void UpdateImport(){ok.Enabled=!accepting&&pack!=null&&target.SelectedIndex>=0;}','''void UpdateImport(){
             var choice=target.SelectedItem as TargetChoice;
             bool packMode=pack!=null,normal=nativeFormat!=null;
-            nativeViewOnly.Enabled=normal&&nativeFormat.Drawing;
+            nativeViewOnly.Visible=nativeViewOnly.Enabled=normal&&nativeFormat.Drawing;
             colors.Enabled=layers.Enabled=packMode||(normal&&nativeFormat.Drawing);
             correct.Enabled=packMode||(normal&&nativeFormat.Options=="DWGImportOptions");
             units.Enabled=position.Enabled=packMode||normal;
@@ -244,6 +244,8 @@ edit("tests/DepthRegression.csproj",[
 ('<Compile Include="../revit/FileBrowserPolicy.cs" Link="FileBrowserPolicy.cs"/>','<Compile Include="../revit/FileBrowserPolicy.cs" Link="FileBrowserPolicy.cs"/><Compile Include="../revit/CadFormatPolicy.cs" Link="CadFormatPolicy.cs"/>')
 ])
 edit("tests/Program.cs",[
+('a.FileName="FU-06.dwg";','a.FileName="FU-06.dwg";a.FileFilter="All files (*.*)";a.NativeViewOnly=false;'),
+('b.Folder==a.Folder&&b.FileName==a.FileName&&','b.Folder==a.Folder&&b.FileName==a.FileName&&b.FileFilter==a.FileFilter&&b.NativeViewOnly==a.NativeViewOnly&&'),
 ('        TestImportPreferences();','''        TestImportPreferences();
         var formats=AP.Str.SmartImport.CadFormatPolicy.Formats;
         var step=AP.Str.SmartImport.CadFormatPolicy.Find("file.STPZ");
