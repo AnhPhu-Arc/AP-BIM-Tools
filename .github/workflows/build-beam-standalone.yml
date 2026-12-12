@@ -10,8 +10,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.110'
       - name: Regression geometry
@@ -21,7 +21,7 @@ jobs:
         shell: powershell
         run: '& ".\beam-v28\standalone\Build-Standalone.ps1"'
       - name: Upload standalone qualification files
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AP-Beam-Rebar-1.1.0-DEV02-Standalone
           path: |
