@@ -1,0 +1,62 @@
+name: AP-STR Windows MSI
+on:
+  push:
+    branches: [ap-str-smart-import-msi]
+    paths:
+      - 'AP_STR_V1.13.1_CI_Source.zip'
+      - '.github/workflows/ap-str-msi.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/ap-str-smart-import-msi'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $PWD 'AP_STR_V1.13.1_CI_Source.zip'
+          if (!(Test-Path -LiteralPath $zip)) { throw 'Upload the AP_STR_V1.13.1_CI_Source.zip archive to the root of this branch first.' }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '5BAF2A0EE9D619E2EBE85421B24610481784640EBF5D17C726745E8B0273C8D0') { throw 'Source archive checksum mismatch.' }
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $PWD 'ap-str-build') -Force
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+            10.0.x
+      - name: Install WiX 4
+        shell: pwsh
+        run: |
+          dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP\ap-str-wix"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP\ap-str-wix" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Compile all targets, run regression, build MSI
+        shell: powershell
+        working-directory: ap-str-build
+        run: |
+          & .\BUILD_MSI.ps1 -RequireAll -UseNuGet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $msi = Get-Item 'MSI_OUTPUT\AP_STR_V1.13.1_FULL_x64.msi' -ErrorAction Stop
+          $report = Get-Content -Raw ($msi.FullName + '.json') | ConvertFrom-Json
+          if ($report.Coverage -ne 'FULL' -or $report.Targets.Count -ne 12) { throw 'Full target matrix not built.' }
+          if ($msi.Length -lt 4096) { throw 'MSI output incomplete.' }
+      - name: Publish installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AP_STR_V1.13.1_FULL_x64
+          path: ap-str-build/MSI_OUTPUT/AP_STR_V1.13.1_FULL_x64.msi*
+          if-no-files-found: error
+      - name: Publish diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AP_STR_V1.13.1_build_logs
+          path: |
+            ap-str-build/msi-build/**/BUILD_MSI.log
+            ap-str-build/msi-build/**/BUILD_REPORT.json
+          if-no-files-found: ignore
