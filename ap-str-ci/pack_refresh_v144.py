@@ -173,4 +173,7 @@ for file in ("BUILD_MSI.ps1","revit/AP.Str.SmartImport.csproj"):
     p=root/file;s=p.read_text(encoding="utf-8-sig");assert "1.14.3" in s;p.write_text(s.replace("1.14.3","1.14.4"),encoding="utf-8")
 edit("BUILD_MSI.ps1",[("$engine='1.12.5'","$engine='1.14.4'")])
 edit("src/AP.Str.XClip.csproj",[("<Version>1.12.5</Version>","<Version>1.14.4</Version>")])
+edit("PackageContents.xml",[
+('<Command Global="APXREVITREPACK" Local="APXREVITREPACK"/>','<Command Global="APXREVITREPACK" Local="APXREVITREPACK"/><Command Global="APXPACKUPDATE" Local="APXPACKUPDATE"/><Command Global="APXPACKAUTO" Local="APXPACKAUTO"/>')
+])
 print("Applied V1.14.4 saved-DWG pack refresh, atomic publish and stale pack guidance.")
