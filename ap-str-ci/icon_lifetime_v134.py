@@ -115,8 +115,22 @@ internal static class Program {
                 Check(files.Handle!=IntPtr.Zero&&places.Handle!=IntPtr.Zero&&store.Images.Handle!=IntPtr.Zero,"native handles not created");
                 Check(store.Images.Images.Count==6,"missing shell icons");
                 files.Rebuild();places.Rebuild();Application.DoEvents();
-                store.Images.ImageSize=new Size(24,24);Application.DoEvents();
-                Check(store.Images.Handle!=IntPtr.Zero&&store.Images.Images.Count==6,"image list recreation failed");
+                // ImageSize and ColorDepth must be fixed before adding icons:
+                // WinForms deliberately clears Images when these change after
+                // creating the native handle. Rebuild the controls, not the size.
+                Check(store.Images.Handle!=IntPtr.Zero&&store.Images.Images.Count==6,"image list lost icons after ListView handle recreation");
+                foreach(string key in new[]{"folder","dwg","drive","network","pc","recent"})
+                    Check(store.Images.Images.IndexOfKey(key)>=0,"missing icon after recreate: "+key);
+                using(var replacementStore=new BrowserIconStore()){
+                    replacementStore.Add("folder",ShellBrowserIcon.Read("folder",true,-1));
+                    replacementStore.Add("dwg",ShellBrowserIcon.Read("drawing.dwg",false,-1));
+                    files.SmallImageList=replacementStore.Images;places.SmallImageList=replacementStore.Images;
+                    files.Rebuild();places.Rebuild();Application.DoEvents();
+                    Check(replacementStore.Images.Handle!=IntPtr.Zero&&replacementStore.Images.Images.Count==2,"replacement image list failed");
+                    files.SmallImageList=store.Images;places.SmallImageList=store.Images;
+                    Application.DoEvents();
+                    Check(store.Images.Images.Count==6,"original icon list failed after reattachment");
+                }
                 files.SmallImageList=null;places.SmallImageList=null;
                 form.Close();store.Dispose();store.Dispose();
             }
