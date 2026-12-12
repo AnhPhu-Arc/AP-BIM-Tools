@@ -6,6 +6,7 @@ on:
       - 'AP_STR_V1.13.1_CI_Source.zip'
       - 'AP_STR_V1.13.1_UnifiedSmartImport_MSI_BuildKit.zip'
       - '.github/workflows/ap-str-msi.yml'
+      - 'ap-str-ci/native_browser_v132.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -74,6 +75,11 @@ jobs:
           '@ | python -
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Apply V1.13.2 native browser source
+        shell: pwsh
+        run: |
+          python ap-str-ci/native_browser_v132.py ap-str-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
@@ -92,21 +98,21 @@ jobs:
         run: |
           & .\BUILD_MSI.ps1 -RequireAll -UseNuGet
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $msi = Get-Item 'MSI_OUTPUT\AP_STR_V1.13.1_FULL_x64.msi' -ErrorAction Stop
+          $msi = Get-Item 'MSI_OUTPUT\AP_STR_V1.13.2_FULL_x64.msi' -ErrorAction Stop
           $report = Get-Content -Raw ($msi.FullName + '.json') | ConvertFrom-Json
           if ($report.Coverage -ne 'FULL' -or $report.Targets.Count -ne 12) { throw 'Full target matrix not built.' }
           if ($msi.Length -lt 4096) { throw 'MSI output incomplete.' }
       - name: Publish installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AP_STR_V1.13.1_FULL_x64
-          path: ap-str-build/MSI_OUTPUT/AP_STR_V1.13.1_FULL_x64.msi*
+          name: AP_STR_V1.13.2_FULL_x64
+          path: ap-str-build/MSI_OUTPUT/AP_STR_V1.13.2_FULL_x64.msi*
           if-no-files-found: error
       - name: Publish diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AP_STR_V1.13.1_build_logs
+          name: AP_STR_V1.13.2_build_logs
           path: |
             ap-str-build/msi-build/**/BUILD_MSI.log
             ap-str-build/msi-build/**/BUILD_REPORT.json
