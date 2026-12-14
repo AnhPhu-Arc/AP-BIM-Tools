@@ -109,7 +109,7 @@ public partial class Entry {
                                 throw new InvalidOperationException("Invalid transformed graphic bounds: "+route);
                             graphics.Add(new GraphicItem{
                                 Id=id,Bounds=bounds,Handle=e.Handle.ToString(),Kind=e.GetType().Name,
-                                Layer=layer,NativePath=depth==0?OriginalRasterPath(tr,e,dir):null,
+                                Layer=layer,NativePath=depth==0||axes==1?OriginalRasterPath(tr,e,dir):null,
                                 Path=new HashSet<ObjectId>(path),Route=route,ToWorld=toWorld,
                                 RequiredLayers=required.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
                                 Nested=depth>0,AllowOriginal=depth==0||axes==1
@@ -314,7 +314,7 @@ public partial class Entry {
                     var leaf=new BlockTableRecord{Name="APX_TEST_LEAF"};table.Add(leaf);tx.AddNewlyCreatedDBObject(leaf,true);
                     var image=new RasterImage();image.SetDatabaseDefaults(db);image.ImageDefId=def.ObjectId;
                     image.Orientation=new CoordinateSystem3d(new Point3d(10,20,0),new Vector3d(40,0,0),new Vector3d(0,30,0));
-                    leaf.AppendEntity(image);tx.AddNewlyCreatedDBObject(image,true);RasterImage.EnableReactors(true);image.AssociateRasterDef(def);image.ShowImage=true;
+                    leaf.AppendEntity(image);tx.AddNewlyCreatedDBObject(image,true);RasterImage.EnableReactors(true);image.AssociateRasterDef(def);image.ShowImage=true;image.Brightness=60;
                     var line=new Line(new Point3d(0,0,0),new Point3d(60,60,0));leaf.AppendEntity(line);tx.AddNewlyCreatedDBObject(line,true);
                     var outer=new BlockTableRecord{Name="APX_TEST_OUTER"};table.Add(outer);tx.AddNewlyCreatedDBObject(outer,true);
                     var innerRef=new BlockReference(new Point3d(100,200,0),leaf.ObjectId){ScaleFactors=new Scale3d(2)};
