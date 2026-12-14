@@ -42,9 +42,17 @@ edit("src/RevitHatchFidelity.cs",[
                     if(insertions.Count>0){
                         var current=order.GetFullDrawOrder(0).Cast<ObjectId>().ToArray();
                         var desired=BatchOrderPolicy.InsertBelow(current,insertions);
-                        order.SetRelativeDrawOrder(new ObjectIdCollection(desired));
-                        if(!order.GetFullDrawOrder(0).Cast<ObjectId>().SequenceEqual(desired))
-                            throw new InvalidOperationException("Batch glyph draw-order verification failed.");
+                        try{
+                            order.SetRelativeDrawOrder(new ObjectIdCollection(desired));
+                            if(!order.GetFullDrawOrder(0).Cast<ObjectId>().SequenceEqual(desired))
+                                throw new InvalidOperationException("Batch glyph draw-order verification failed.");
+                        }catch(System.Exception){
+                            // Restore old relative order before the proven per-point fallback.
+                            order.SetRelativeDrawOrder(new ObjectIdCollection(current));
+                            if(!order.GetFullDrawOrder(0).Cast<ObjectId>().SequenceEqual(current))throw;
+                            foreach(var item in insertions)order.MoveBelow(new ObjectIdCollection(new[]{item.Value}),item.Key);
+                            if(!order.GetFullDrawOrder(0).Cast<ObjectId>().SequenceEqual(desired))throw;
+                        }
                     }
                     tr.Commit();report.ExistingPoints+=existing.Length;report.SmallGlyphs+=small;''')
 ])
@@ -72,25 +80,26 @@ edit("src/AdaptiveImageTiles.cs",[
 p=root/"src/AdaptiveNativePlot.cs";s=p.read_text(encoding="utf-8-sig")
 old='''        diagnostic="adaptive plot not required";var db=work.Database;'''
 assert s.count(old)==1
-s=s.replace(old,r'''        if(TryAdaptivePlotCore(work,modelId,calibrationLayer,graphic,all,file,true,out diagnostic))return true;
+s=s.replace(old,r'''        var clock=System.Diagnostics.Stopwatch.StartNew();
+        if(TryAdaptivePlotCore(work,modelId,calibrationLayer,graphic,all,file,true,clock,out diagnostic))return true;
         // A grid of 1 needs no additional plotting. If the combined-calibration
         // mosaic failed, retry the original fully separated calibration path.
-        if(diagnostic=="adaptive plot not required")return false;
+        if(!diagnostic.StartsWith("retry separated: ",StringComparison.Ordinal)||clock.Elapsed.TotalSeconds>90)return false;
         string first=diagnostic;
-        bool ready=TryAdaptivePlotCore(work,modelId,calibrationLayer,graphic,all,file,false,out diagnostic);
+        bool ready=TryAdaptivePlotCore(work,modelId,calibrationLayer,graphic,all,file,false,clock,out diagnostic);
         diagnostic="fast path: "+first+"; verified legacy path: "+diagnostic;
         return ready;
     }
     static bool TryAdaptivePlotCore(Document work,ObjectId modelId,ObjectId calibrationLayer,GraphicItem graphic,
-        Dictionary<ObjectId,bool> all,string file,bool fast,out string diagnostic){
+        Dictionary<ObjectId,bool> all,string file,bool fast,System.Diagnostics.Stopwatch clock,out string diagnostic){
         diagnostic="adaptive plot not required";var db=work.Database;
-        int plotCalls=0,combined=0;''')
+        int plotCalls=0,combined=0,misses=0;''')
 a=s.index('                        using(var tr=db.TransactionManager.StartTransaction()){')
 b=s.index('                        using(var image=new Bitmap(crop)){',a)
 prior=s[a:b]
 assert 'CropGraphic(raw,crop,bounds,p0,p1,p2,s,cal,true);' in prior
 s=s[:a]+r'''                        bool done=false;
-                        if(fast){
+                        if(fast&&misses<2){
                             try{
                                 using(var tr=db.TransactionManager.StartTransaction()){
                                     IsolateGraphic(tr,all,graphic);
@@ -108,6 +117,7 @@ s=s[:a]+r'''                        bool done=false;
                                 if(done)combined++;
                             }catch(System.Exception){done=false;}
                             if(!done){
+                                misses++;
                                 // Failed combined marks must not leak into the verified fallback.
                                 using(var tr=db.TransactionManager.StartTransaction()){
                                     foreach(var id in marks)if(!id.IsNull&&id.IsValid&&!id.IsErased)tr.GetObject(id,OpenMode.ForWrite).Erase();
@@ -119,8 +129,9 @@ s=s[:a]+r'''                        bool done=false;
                         if(!done){
 '''+prior.replace('work.Editor.Regen();RenderGraphic(work,modelId,cal','work.Editor.Regen();plotCalls++;RenderGraphic(work,modelId,cal').replace('work.Editor.Regen();RenderGraphic(work,modelId,raw','work.Editor.Regen();plotCalls++;RenderGraphic(work,modelId,raw')+r'''                        }
 '''+s[b:]
+s=s.replace('        var clock=System.Diagnostics.Stopwatch.StartNew();\n        try{','        try{')
 s=s.replace('foreach(var id in marks)if(!id.IsErased)tr.GetObject(id,OpenMode.ForWrite).Erase();','foreach(var id in marks)if(!id.IsNull&&id.IsValid&&!id.IsErased)tr.GetObject(id,OpenMode.ForWrite).Erase();')
-s=s.replace('if(mosaic==null)return false;','if(mosaic==null){diagnostic+="; plot calls="+plotCalls+"; combined="+combined+"; elapsed="+clock.Elapsed.TotalSeconds.ToString("F1")+"s";return false;}')
+s=s.replace('if(mosaic==null)return false;','if(mosaic==null){diagnostic=(combined>0?"retry separated: ":"")+diagnostic+"; plot calls="+plotCalls+"; combined="+combined+"; elapsed="+clock.Elapsed.TotalSeconds.ToString("F1")+"s";return false;}')
 s=s.replace('File.Replace(stage,file,null);return true;','File.Replace(stage,file,null);diagnostic+="; plot calls="+plotCalls+"; combined="+combined+"; elapsed="+clock.Elapsed.TotalSeconds.ToString("F1")+"s";return true;')
 p.write_text(s,encoding="utf-8")
 # Persist coarse stage timings in the original document's F2 and manifest.
