@@ -338,6 +338,67 @@ edit("tests/Program.cs",[
     }
     static void TestImportPreferences()''')
 ])
+
+# Guard against the V1.15.3 short-line-to-SOLID expansion. Native points
+# still use the established glyph path; finite dashes retain exact geometry.
+edit("src/HatchDotPolicy.cs",[
+    ('    internal static double Target(double mmPerUnit,double minScale){',
+     '''    internal static bool IsPointLike(double length){
+        if(double.IsNaN(length)||double.IsInfinity(length)||length<0)
+            throw new ArgumentException("Invalid native hatch stroke length.");
+        return length<=1e-9;
+    }
+    internal static double Target(double mmPerUnit,double minScale){''')
+])
+edit("src/RevitDotGlyphs.cs",[
+    ('if(e is Line line)return line.Length<target*.5;',
+     'if(e is Line line)return HatchDotPolicy.IsPointLike(line.Length);')
+])
+edit("src/RevitHatchFidelity.cs",[
+    ('SmallGlyphs,StoredRecovered;', 'SmallGlyphs,StoredRecovered,ShortLinesRetained;'),
+    ('+" density-limited small glyph(s); "+Preserved',
+     '+" density-limited small glyph(s); "+ShortLinesRetained+" finite short line(s) retained; "+Preserved'),
+    ('double scale=scales[h.OwnerId],target=HatchDotPolicy.Target(mm,scale);',
+     '''double scale=scales[h.OwnerId],target=HatchDotPolicy.Target(mm,scale);
+                    int shortLines=strokes.OfType<Line>().Count(l=>!HatchDotPolicy.IsPointLike(l.Length)&&l.Length<target*.5);'''),
+    ('report.Converted++;if(pass==1)report.StoredRecovered++;report.Strokes+=strokes.Count;',
+     'report.Converted++;if(pass==1)report.StoredRecovered++;report.ShortLinesRetained+=shortLines;report.Strokes+=strokes.Count;'),
+    ('        if(report.SmallGlyphs>0&&report.Notes.Count<40)',
+     '''        if(report.ShortLinesRetained>0&&report.Notes.Count<200)report.Notes.Add("Finite short strokes retained as lines; Revit display of sub-tolerance curves requires runtime verification.");
+        if(report.SmallGlyphs>0&&report.Notes.Count<40)''')
+])
+edit("src/RevitPack.cs",[
+    ('new XAttribute("hatchDotGlyphs",hatchReport.DotGlyphs),',
+     'new XAttribute("hatchDotGlyphs",hatchReport.DotGlyphs),new XAttribute("hatchShortLinesRetained",hatchReport.ShortLinesRetained),'),
+    ('hatchReport.Unconverted>0||hatchReport.SmallGlyphs>0?',
+     'hatchReport.Unconverted>0||hatchReport.SmallGlyphs>0||hatchReport.ShortLinesRetained>0?'),
+    ('+" density-limited glyph(s). See F2.', '+" density-limited glyph(s), "+hatchReport.ShortLinesRetained+" finite short line(s) require display verification. See F2.')
+])
+edit("revit/SmartImport.cs",[
+    ('small=(int?)root.Attribute("smallDotGlyphs")??0;',
+     'small=(int?)root.Attribute("smallDotGlyphs")??0,shortLines=(int?)root.Attribute("hatchShortLinesRetained")??0;'),
+    ('+", small glyphs="+small;', '+", small glyphs="+small+", finite short lines="+shortLines;'),
+    ('if(retained>0||small>0)p.HatchStatus', 'if(retained>0||small>0||shortLines>0)p.HatchStatus')
+])
+edit("tests/Program.cs",[
+    ('        TestStoredHatchRecovery();',
+     '''        TestStoredHatchRecovery();
+        Check(HatchDotPolicy.IsPointLike(0),"true hatch point");
+        Check(!HatchDotPolicy.IsPointLike(.00001),"finite tiny hatch line retained");
+        Check(!HatchDotPolicy.IsPointLike(.5),"short hatch dash must not become SOLID");
+        Check(!HatchDotPolicy.IsPointLike(2),"normal hatch line retained");''')
+])
+edit("src/RevitHatchNativeTest.cs",[
+    ('                var report=RevitHatchFidelity.Apply(db,modelId);',
+     '''                using(var shortStroke=new Line(new Point3d(0,0,0),new Point3d(.5,0,0)))
+                using(var nativeDot=new DBPoint(new Point3d(0,0,0)))
+                using(var zeroStroke=new Line(new Point3d(0,0,0),new Point3d(0,0,0))){
+                    if(RevitDotGlyphs.NeedsGlyph(shortStroke,1.6)||!RevitDotGlyphs.NeedsGlyph(nativeDot,1.6)||!RevitDotGlyphs.NeedsGlyph(zeroStroke,1.6))
+                        throw new InvalidOperationException("Hatch finite stroke/dot classification regression.");
+                }
+                var report=RevitHatchFidelity.Apply(db,modelId);''')
+])
+
 for file in ("BUILD_MSI.ps1","src/AP.Str.XClip.csproj","revit/AP.Str.SmartImport.csproj"):
     p=root/file;s=p.read_text(encoding="utf-8-sig");assert "1.15.5" in s;p.write_text(s.replace("1.15.5","1.15.6"),encoding="utf-8")
 print("Applied V1.15.6: bounded stored-pattern fallback, forced write on copied locked layers, persistent hatch audit and visible incomplete warnings.")
