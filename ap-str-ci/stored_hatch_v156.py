@@ -249,7 +249,8 @@ def rep(a,b):
     s=s.replace(a,b,1)
 rep('internal int Converted,Strokes,Preserved,Unconverted,DotGlyphs,ExistingPoints,SmallGlyphs;','internal int Converted,Strokes,Preserved,Unconverted,DotGlyphs,ExistingPoints,SmallGlyphs,StoredRecovered;')
 rep('+" vector strokes, "+DotGlyphs','+" vector strokes ("+StoredRecovered+" stored-pattern recoveries), "+DotGlyphs')
-rep('        foreach(var id in ids){',r'''        var retry=new List<ObjectId>();var reasons=new Dictionary<ObjectId,string>();
+rep('        double mm=HatchDotPolicy.MillimetersPerUnit((int)db.Insunits);\n        foreach(var id in ids){',r'''        double mm=HatchDotPolicy.MillimetersPerUnit((int)db.Insunits);
+        var retry=new List<ObjectId>();var reasons=new Dictionary<ObjectId,string>();
         Dictionary<string,List<StoredHatchPolicy.Family>> stored=null;
         for(int pass=0;pass<2;pass++){
         if(pass==1){
