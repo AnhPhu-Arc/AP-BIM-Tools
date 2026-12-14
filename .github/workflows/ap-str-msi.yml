@@ -180,10 +180,45 @@ jobs:
             $p=Start-Process msiexec.exe -ArgumentList @('/i',('"' + $path + '"'),'/qn','/norestart','/L*v',('"' + $log + '"')) -Wait -PassThru
             if($p.ExitCode -ne 0){throw "MSI installation failed: $($p.ExitCode). Log: $log"}
           }
+          # Read identities directly from the MSI databases, not an assumed ARP registry view.
+          function Read-MsiProperty($path,$name){
+            $installer=New-Object -ComObject WindowsInstaller.Installer
+            $db=$null;$view=$null;$record=$null
+            try{
+              $db=$installer.GetType().InvokeMember('OpenDatabase','InvokeMethod',$null,$installer,@($path,0))
+              $sql='SELECT `Value` FROM `Property` WHERE `Property`='+"'"+$name+"'"
+              $view=$db.GetType().InvokeMember('OpenView','InvokeMethod',$null,$db,@($sql))
+              $null=$view.GetType().InvokeMember('Execute','InvokeMethod',$null,$view,$null)
+              $record=$view.GetType().InvokeMember('Fetch','InvokeMethod',$null,$view,$null)
+              if(!$record){throw "MSI property missing: $name"}
+              return [string]$record.GetType().InvokeMember('StringData','GetProperty',$null,$record,@(1))
+            }finally{
+              if($view){$null=$view.GetType().InvokeMember('Close','InvokeMethod',$null,$view,$null)}
+              foreach($obj in @($record,$view,$db,$installer)){if($null -ne $obj){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj)}}
+            }
+          }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public static class APXMsiState {
+            [DllImport("msi.dll",CharSet=CharSet.Unicode,EntryPoint="MsiQueryProductStateW")]
+            public static extern int State(string product);
+            [DllImport("msi.dll",CharSet=CharSet.Unicode,EntryPoint="MsiEnumRelatedProductsW")]
+            public static extern uint Related(string upgrade,uint reserved,uint index,StringBuilder product);
+          }
+          '@
           $old=(Get-Item 'upgrade-baseline\AP_STR_V1.14.5_FULL_x64.msi').FullName
           $new=(Get-Item 'ap-str-build\MSI_OUTPUT\AP_STR_V1.14.8_FULL_x64.msi').FullName
           $logs=Join-Path $PWD 'upgrade-logs';New-Item $logs -ItemType Directory -Force|Out-Null
+          $oldCode=Read-MsiProperty $old 'ProductCode'
+          $newCode=Read-MsiProperty $new 'ProductCode'
+          $upgrade=Read-MsiProperty $new 'UpgradeCode'
+          if($oldCode -eq $newCode -or (Read-MsiProperty $old 'UpgradeCode') -ne $upgrade){throw 'Invalid major upgrade identity'}
+          if((Read-MsiProperty $new 'ProductVersion') -ne '1.14.8'){throw 'Invalid MSI ProductVersion'}
+          Write-Host "MSI identity: old=$oldCode new=$newCode upgrade=$upgrade"
           Install-Msi $old (Join-Path $logs 'old.log')
+          if([APXMsiState]::State($oldCode) -ne 5){throw 'Baseline MSI not installed for this user'}
           $pref=Join-Path $env:LOCALAPPDATA 'AP-STR\SmartImport\Preferences.xml'
           New-Item (Split-Path $pref) -ItemType Directory -Force|Out-Null
           [IO.File]::WriteAllText($pref,'<smartImportPreferences version="1"><folder>TEST</folder></smartImportPreferences>')
@@ -204,8 +239,20 @@ jobs:
             if((Get-FileHash -LiteralPath $dll).Hash -ne $t.SHA256){throw "Installed DLL mismatch: $dll"}
             if([Diagnostics.FileVersionInfo]::GetVersionInfo($dll).FileVersion -notin @('1.14.8','1.14.8.0')){throw "Installed DLL version mismatch: $dll"}
           }
-          $products=@(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue|Get-ItemProperty|Where-Object {$_.DisplayName -eq 'AP-STR XCLIP and Smart CAD Import'})
-          if($products.Count -ne 1 -or $products[0].DisplayVersion -ne '1.14.8'){throw 'Expected exactly one current AP-STR MSI product'}
+          $oldState=[APXMsiState]::State($oldCode)
+          $newState=[APXMsiState]::State($newCode)
+          Write-Host "Windows Installer product state: old=$oldState new=$newState"
+          if($oldState -ne -1 -or $newState -ne 5){throw 'Major upgrade did not remove the old MSI and install the new MSI'}
+          $related=@()
+          for($i=0;$i -lt 100;$i++){
+            $sb=New-Object Text.StringBuilder 39
+            $rc=[APXMsiState]::Related($upgrade,0,$i,$sb)
+            if($rc -eq 259){break}
+            if($rc -ne 0){throw "MsiEnumRelatedProducts failed: $rc"}
+            $related+= $sb.ToString()
+          }
+          Write-Host "Related products: $($related -join ', ')"
+          if($related.Count -ne 1 -or $related[0] -ne $newCode){throw 'Expected exactly one current AP-STR MSI product by UpgradeCode'}
           Write-Host 'PASS: installed V1.14.5 then upgraded to V1.14.8; 12 DLL hashes and preferences verified; legacy root DLL removed.'
       - name: Publish installer artifact
         uses: actions/upload-artifact@v6
