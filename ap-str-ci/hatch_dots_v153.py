@@ -81,7 +81,7 @@ internal static class RevitDotGlyphs {
     }
     internal static bool NeedsGlyph(Entity e,double target){
         if(e is DBPoint)return true;
-        if(e is Line line)return line.Length<target*.75;
+        if(e is Line line)return line.Length<target*.5;
         throw new InvalidOperationException("Unsupported native hatch stroke "+e.GetType().Name);
     }
     internal static Solid Make(Entity source,double diameter){
@@ -131,7 +131,7 @@ s=s[:a]+r'''    // Collect each reachable definition once, but calculate the sma
             if(id.IsErased)continue;
             var entity=tr.GetObject(id,OpenMode.ForRead) as Entity;
             if(entity is Hatch){if(add)ids.Add(id);}
-            else if(entity is DBPoint){if(add)points.Add(id);}
+            else if(entity is DBPoint||(entity is Line tiny&&tiny.Length<=1e-9)){if(add)points.Add(id);}
             else if(entity is BlockReference b){
                 var f=b.ScaleFactors;double min=Math.Min(Math.Abs(f.X),Math.Abs(f.Y));
                 Collect(tr,b.BlockTableRecord,scales,first,ids,points,scale*min,depth+1);
@@ -183,14 +183,14 @@ rep('        return report;\n    }\n}',r'''        // XCLIP may have already exp
                 using(var tr=db.TransactionManager.StartTransaction()){
                     double scale=scales[group.Key],target=HatchDotPolicy.Target(mm,scale);
                     var neighbors=new HatchDotPolicy.Neighbors(target);
-                    var existing=group.Value.Select(id=>(DBPoint)tr.GetObject(id,OpenMode.ForRead)).Where(e=>e.Visible).ToArray();
-                    foreach(var point in existing)neighbors.Add(point.Position.X,point.Position.Y);
-                    if(report.Strokes+report.ExistingPoints+existing.Length>Total)throw new InvalidOperationException("Existing point glyph budget exceeded.");
+                    var existing=group.Value.Select(id=>(Entity)tr.GetObject(id,OpenMode.ForRead)).Where(e=>e.Visible).ToArray();
+                    foreach(var point in existing){var p=RevitDotGlyphs.Center(point);neighbors.Add(p.X,p.Y);}
+                    if(existing.Length>30000||report.Strokes+report.ExistingPoints+existing.Length>Total)throw new InvalidOperationException("Existing point glyph budget exceeded.");
                     var owner=(BlockTableRecord)tr.GetObject(group.Key,OpenMode.ForWrite);
                     var order=(DrawOrderTable)tr.GetObject(owner.DrawOrderTableId,OpenMode.ForWrite);
                     int small=0;
                     foreach(var point in existing){
-                        var p=point.Position;double diameter=HatchDotPolicy.Diameter(target,neighbors.Nearest(p.X,p.Y));
+                        var p=RevitDotGlyphs.Center(point);double diameter=HatchDotPolicy.Diameter(target,neighbors.Nearest(p.X,p.Y));
                         if(diameter*mm*scale<1.2)small++;
                         using(var glyph=RevitDotGlyphs.Make(point,diameter)){
                             glyph.LinetypeId=db.ContinuousLinetype;
@@ -213,7 +213,7 @@ rep('        return report;\n    }\n}',r'''        // XCLIP may have already exp
         using(var tr=db.TransactionManager.StartTransaction()){
             foreach(var id in ids){
                 if(id.IsErased)continue;
-                var p=(DBPoint)tr.GetObject(id,OpenMode.ForRead);
+                var p=(Entity)tr.GetObject(id,OpenMode.ForRead);
                 if(!groups.TryGetValue(p.OwnerId,out var group)){group=new List<ObjectId>();groups[p.OwnerId]=group;}
                 group.Add(id);
             }
@@ -233,13 +233,14 @@ edit("src/RevitHatchNativeTest.cs",[
 ('                var report=RevitHatchFidelity.Apply(db,modelId);',r'''                using(var tx=db.TransactionManager.StartTransaction()){
                     var model=(BlockTableRecord)tx.GetObject(modelId,OpenMode.ForWrite);
                     var point=new DBPoint(new Point3d(400,100,0));point.SetDatabaseDefaults(db);model.AppendEntity(point);tx.AddNewlyCreatedDBObject(point,true);
+                    var zero=new Line(new Point3d(410,100,0),new Point3d(410,100,0));zero.SetDatabaseDefaults(db);model.AppendEntity(zero);tx.AddNewlyCreatedDBObject(zero,true);
                     tx.Commit();
                 }
                 var report=RevitHatchFidelity.Apply(db,modelId);'''),
 ('if(entities.Length!=report.Strokes||entities.Any(e=>!(e is Line)))throw new InvalidOperationException("Hatch-only geometry mismatch.");',
-r'''if(report.ExistingPoints!=1||entities.Length!=report.Strokes+2||entities.Count(e=>e is DBPoint)!=1||entities.Count(e=>e is Solid)!=1)
+r'''if(report.ExistingPoints!=2||entities.Length!=report.Strokes+4||entities.Count(e=>e is DBPoint)!=1||entities.Count(e=>e is Solid)!=2)
                         throw new InvalidOperationException("Hatch/point geometry mismatch.");
-                    var glyph=(Solid)entities.Single(e=>e is Solid);var bounds=glyph.GeometricExtents;
+                    var glyph=entities.OfType<Solid>().OrderBy(e=>e.GeometricExtents.MinPoint.X).First();var bounds=glyph.GeometricExtents;
                     var center=bounds.MinPoint+(bounds.MaxPoint-bounds.MinPoint)*.5;
                     if(center.DistanceTo(new Point3d(400,100,0))>1e-7||bounds.MinPoint.DistanceTo(bounds.MaxPoint)<=0)
                         throw new InvalidOperationException("Dot glyph position or size mismatch.");''')
