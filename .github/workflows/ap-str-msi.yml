@@ -19,6 +19,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     if: github.ref == 'refs/heads/ap-str-smart-import-msi'
@@ -164,6 +165,48 @@ jobs:
           $report = Get-Content -Raw ($msi.FullName + '.json') | ConvertFrom-Json
           if ($report.Coverage -ne 'FULL' -or $report.Targets.Count -ne 12) { throw 'Full target matrix not built.' }
           if ($msi.Length -lt 4096) { throw 'MSI output incomplete.' }
+      - name: Download previously released V1.14.5 MSI
+        uses: actions/download-artifact@v7
+        with:
+          name: AP_STR_V1.14.5_FULL_x64
+          run-id: 48995650923
+          github-token: ${{ github.token }}
+          path: upgrade-baseline
+      - name: Verify real MSI in-place upgrade and settings preservation
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          function Install-Msi($path,$log){
+            $p=Start-Process msiexec.exe -ArgumentList @('/i',('"' + $path + '"'),'/qn','/norestart','/L*v',('"' + $log + '"')) -Wait -PassThru
+            if($p.ExitCode -ne 0){throw "MSI installation failed: $($p.ExitCode). Log: $log"}
+          }
+          $old=(Get-Item 'upgrade-baseline\AP_STR_V1.14.5_FULL_x64.msi').FullName
+          $new=(Get-Item 'ap-str-build\MSI_OUTPUT\AP_STR_V1.14.8_FULL_x64.msi').FullName
+          $logs=Join-Path $PWD 'upgrade-logs';New-Item $logs -ItemType Directory -Force|Out-Null
+          Install-Msi $old (Join-Path $logs 'old.log')
+          $pref=Join-Path $env:LOCALAPPDATA 'AP-STR\SmartImport\Preferences.xml'
+          New-Item (Split-Path $pref) -ItemType Directory -Force|Out-Null
+          [IO.File]::WriteAllText($pref,'<smartImportPreferences version="1"><folder>TEST</folder></smartImportPreferences>')
+          $prefHash=(Get-FileHash $pref).Hash
+          $key='HKCU:\Software\AP-STR\XClipCleaner'
+          New-Item $key -Force|Out-Null
+          New-ItemProperty $key -Name LastOutputDirectory -Value 'TEST-PRESERVE' -Force|Out-Null
+          $bundle=Join-Path $env:APPDATA 'Autodesk\ApplicationPlugins\AP_STR_XClipCleaner.bundle'
+          $legacy=Join-Path $bundle 'Contents\AP.Str.XClip.dll'
+          Copy-Item (Join-Path $bundle 'Contents\2021\AP.Str.XClip.dll') $legacy
+          Install-Msi $new (Join-Path $logs 'upgrade.log')
+          if(Test-Path $legacy){throw 'Legacy root DLL was not removed'}
+          if((Get-FileHash $pref).Hash -ne $prefHash){throw 'Revit preferences were modified'}
+          if((Get-ItemProperty $key).LastOutputDirectory -ne 'TEST-PRESERVE'){throw 'CAD preferences were modified'}
+          $report=Get-Content 'ap-str-build\MSI_OUTPUT\AP_STR_V1.14.8_FULL_x64.msi.json' -Raw|ConvertFrom-Json
+          foreach($t in $report.Targets){
+            $dll=if($t.Kind -eq 'AutoCAD'){Join-Path $bundle "Contents\$($t.Year)\AP.Str.XClip.dll"}else{Join-Path $env:APPDATA "Autodesk\Revit\Addins\$($t.Year)\AP.Str.SmartImport.dll"}
+            if((Get-FileHash -LiteralPath $dll).Hash -ne $t.SHA256){throw "Installed DLL mismatch: $dll"}
+            if([Diagnostics.FileVersionInfo]::GetVersionInfo($dll).FileVersion -notin @('1.14.8','1.14.8.0')){throw "Installed DLL version mismatch: $dll"}
+          }
+          $products=@(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue|Get-ItemProperty|Where-Object {$_.DisplayName -eq 'AP-STR XCLIP and Smart CAD Import'})
+          if($products.Count -ne 1 -or $products[0].DisplayVersion -ne '1.14.8'){throw 'Expected exactly one current AP-STR MSI product'}
+          Write-Host 'PASS: installed V1.14.5 then upgraded to V1.14.8; 12 DLL hashes and preferences verified; legacy root DLL removed.'
       - name: Publish installer artifact
         uses: actions/upload-artifact@v6
         with:
@@ -178,4 +221,5 @@ jobs:
           path: |
             ap-str-build/msi-build/**/BUILD_MSI.log
             ap-str-build/msi-build/**/BUILD_REPORT.json
+            upgrade-logs/*.log
           if-no-files-found: ignore
