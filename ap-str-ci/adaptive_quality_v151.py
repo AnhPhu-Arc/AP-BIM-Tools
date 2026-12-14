@@ -100,7 +100,7 @@ edit("src/NativeBitmap.cs",[
                     if(candidate!=null){
                         long size=(long)candidate.Stride*candidate.Height;
                         int imageSize=I32(b,i+20);
-                        if(imageSize==size||(imageSize==0&&size==b.Length-at))d=candidate;
+                        if(imageSize==size||imageSize==0)d=candidate;
                     }
                 }
             }
@@ -113,9 +113,13 @@ edit("src/OleCompoundStreams.cs",[
 # cannot yield verified candidates. Keep cached bitmap provenance distinct.
 edit("src/ImageQualityRecovery.cs",[
 ('if(native.Count==0)native.Add(Tuple.Create(payload,"embedded-bitmap-verified"));',
- 'native.Add(Tuple.Create(payload,"embedded-bitmap-verified"));'),
-('if(Math.Abs(score-bestScore)<3&&MatchScore(candidate,best)>5){ambiguous=true;continue;}',
- 'if(Math.Abs(score-bestScore)<3&&MatchScore(candidate,best)>5){ambiguous=true;continue;}')
+ 'if(streams.Count==0)native.Add(Tuple.Create(payload,"embedded-bitmap-verified"));'),
+('double bestScore=double.PositiveInfinity;bool ambiguous=false;',
+ 'double bestScore=double.PositiveInfinity;bool ambiguous=false;var dimensions=new List<string>();'),
+('if(++candidates>128)break;',
+ 'if(++candidates>128)break;if(dimensions.Count<16)dimensions.Add(dib.Width+"x"+dib.Height+" "+dib.Depth+"bpp");'),
+('diagnostic="bitmap candidates="+candidates+"; matched="+matched+(ambiguous?"; ambiguous content":"");',
+ 'diagnostic="bitmap candidates="+candidates+"; matched="+matched+"; streams="+string.Join(",",OleCompoundStreams.Read(payload,true).Take(16).Select(x=>x.Name.Replace("\\u0002","")+"="+x.Data.Length))+"; dimensions="+string.Join(",",dimensions)+(ambiguous?"; ambiguous content":"");')
 ])
 # Bounded tile composition: each tile is independently plotted and calibrated;
 # common overlaps and the previous full-frame plot must agree.
@@ -227,7 +231,7 @@ public partial class Entry {
             using(var reference=new Bitmap(file)){
                 int n=AdaptiveImageTiles.Grid(reference.Width,reference.Height);
                 if(n==1)return false;
-                tiles=AdaptiveImageTiles.Plan(n);
+                tiles=AdaptiveImageTiles.Plan(n);long storedPixels=0;
                 var b=graphic.Bounds;double w=b.MaxPoint.X-b.MinPoint.X,h=b.MaxPoint.Y-b.MinPoint.Y;
                 foreach(var tile in tiles){
                     // Budget is checked between native plot calls (not an unsafe cancellation).
@@ -263,7 +267,11 @@ public partial class Entry {
                         }
                         work.Editor.Regen();RenderGraphic(work,modelId,raw,p0,p1,p2,s);
                         CropGraphic(raw,crop,bounds,p0,p1,p2,s,cal,true);
-                        using(var image=new Bitmap(crop))tile.Image=new Bitmap(image);
+                        using(var image=new Bitmap(crop)){
+                            storedPixels+=(long)image.Width*image.Height;
+                            if(storedPixels>48000000)throw new InvalidOperationException("Adaptive tile memory budget exceeded.");
+                            tile.Image=new Bitmap(image);
+                        }
                     }finally{
                         using(var tr=db.TransactionManager.StartTransaction()){
                             foreach(var id in marks)if(!id.IsErased)tr.GetObject(id,OpenMode.ForWrite).Erase();
@@ -288,9 +296,16 @@ public partial class Entry {
 # Keep the known-good one-pass crop path identical, adding only an optional
 # calibration-only plot and uniform tile support.
 edit("src/RevitPack.cs",[
+('static void RenderGraphic(Document doc,ObjectId modelId,string file,Point3d p0,Point3d p1,Point3d p2,double s) {','static void RenderGraphic(Document doc,ObjectId modelId,string file,Point3d p0,Point3d p1,Point3d p2,double s,Action<string> trace=null) {'),
+('RenderGraphicCore(doc,modelId,file,p0,p1,p2,s,true);','RenderGraphicCore(doc,modelId,file,p0,p1,p2,s,true,trace);'),
+('RenderGraphicCore(doc,modelId,file,p0,p1,p2,s,false);','RenderGraphicCore(doc,modelId,file,p0,p1,p2,s,false,trace);'),
+('double s,bool high) {','double s,bool high,Action<string> trace) {'),
+('v.SetCanonicalMediaName(settings,choice);','trace?.Invoke("PNG media "+choice+"; available="+string.Join(",",media.Take(32)));v.SetCanonicalMediaName(settings,choice);'),
 ('var olePayloads=NativeBitmap.ReadOlePayloads(db,graphics.Any(g=>g.Kind=="Ole2Frame"));',
  'var olePayloads=NativeBitmap.ReadOlePayloads(db,graphics.Any(g=>g.Kind=="Ole2Frame"),out string payloadDiagnostic);'),
-('string quality="plot-high-graphics";','string quality="plot-high-graphics",imageDiagnostic="";'),
+('string quality="plot-high-graphics";','string quality="plot-high-graphics",imageDiagnostic="",plotDiagnostic="";'),
+('stage="render PNG";RenderGraphic(work,modelId,rawPlot,p0,p1,p2,s);','stage="render PNG";RenderGraphic(work,modelId,rawPlot,p0,p1,p2,s,value=>plotDiagnostic=value);'),
+('name=Path.GetFileName(file);int pixelsX,pixelsY;','imageDiagnostic=(string.IsNullOrEmpty(plotDiagnostic)?"":plotDiagnostic+"; ")+imageDiagnostic;name=Path.GetFileName(file);int pixelsX,pixelsY;'),
 ('if(NativeBitmap.TryOriginalEncoded(payload,catalog,file,w/h,out originalPath,out originalQuality,out originalDiagnostic)) {file=originalPath;quality=originalQuality;}',
  'if(NativeBitmap.TryOriginalEncoded(payload,catalog,file,w/h,out originalPath,out originalQuality,out originalDiagnostic)) {file=originalPath;quality=originalQuality;imageDiagnostic=originalDiagnostic;}'),
 ('work.Editor.WriteMessage("\\nAPX image "+graphic.Route+": "+quality+"; payload bytes="+(payload==null?0:payload.Length)+"; "+originalDiagnostic+"; "+bitmapDiagnostic);',
