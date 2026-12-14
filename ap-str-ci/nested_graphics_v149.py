@@ -274,6 +274,100 @@ edit("tests/Program.cs",[
         Check(!AP.Str.XClip.NestedGraphicPolicy.LayerSelected(new[]{"A","B"},new System.Collections.Generic.HashSet<string>{"B"}),"excluded INSERT parent excludes image");
 ''')
 ])
+# Optional native command uses actual AutoCAD database and plot APIs; no
+# customer file or proprietary asset is staged into GitHub.
+write("src/NestedGraphicNativeTest.cs",r'''using System;
+using System.IO;
+using System.Linq;
+using System.Xml.Linq;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.Runtime;
+using App=Autodesk.AutoCAD.ApplicationServices.Application;
+namespace AP.Str.XClip {
+public partial class Entry {
+    [CommandMethod("APXNESTEDTEST",CommandFlags.Session)]
+    public void NestedGraphicSelfTest(){
+        var original=App.DocumentManager.MdiActiveDocument;if(original==null)return;
+        string folder=Path.Combine(Path.GetTempPath(),"APX_NESTED_TEST_"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        string png=Path.Combine(folder,"source.png"),dwg=Path.Combine(folder,"nested.dwg");
+        var previous=HostApplicationServices.WorkingDatabase;
+        try{
+            using(var bmp=new System.Drawing.Bitmap(400,300)){
+                using(var g=System.Drawing.Graphics.FromImage(bmp)){
+                    g.Clear(System.Drawing.Color.White);
+                    g.FillRectangle(System.Drawing.Brushes.Blue,0,0,200,150);
+                    g.FillRectangle(System.Drawing.Brushes.Red,200,150,200,150);
+                }
+                bmp.Save(png,System.Drawing.Imaging.ImageFormat.Png);
+            }
+            using(var db=new Database(true,true)){
+                HostApplicationServices.WorkingDatabase=db;
+                using(var tx=db.TransactionManager.StartTransaction()){
+                    var imageDictId=RasterImageDef.GetImageDictionary(db);
+                    if(imageDictId.IsNull)imageDictId=RasterImageDef.CreateImageDictionary(db);
+                    var dict=(DBDictionary)tx.GetObject(imageDictId,OpenMode.ForWrite);
+                    var def=new RasterImageDef{SourceFileName=png};def.Load();
+                    dict.SetAt("APX_NESTED_RASTER",def);tx.AddNewlyCreatedDBObject(def,true);
+                    var table=(BlockTable)tx.GetObject(db.BlockTableId,OpenMode.ForWrite);
+                    var leaf=new BlockTableRecord{Name="APX_TEST_LEAF"};table.Add(leaf);tx.AddNewlyCreatedDBObject(leaf,true);
+                    var image=new RasterImage();image.SetDatabaseDefaults(db);image.ImageDefId=def.ObjectId;
+                    image.Orientation=new CoordinateSystem3d(new Point3d(10,20,0),new Vector3d(40,0,0),new Vector3d(0,30,0));
+                    leaf.AppendEntity(image);tx.AddNewlyCreatedDBObject(image,true);RasterImage.EnableReactors(true);image.AssociateRasterDef(def);image.ShowImage=true;
+                    var line=new Line(new Point3d(0,0,0),new Point3d(60,60,0));leaf.AppendEntity(line);tx.AddNewlyCreatedDBObject(line,true);
+                    var outer=new BlockTableRecord{Name="APX_TEST_OUTER"};table.Add(outer);tx.AddNewlyCreatedDBObject(outer,true);
+                    var innerRef=new BlockReference(new Point3d(100,200,0),leaf.ObjectId){ScaleFactors=new Scale3d(2)};
+                    outer.AppendEntity(innerRef);tx.AddNewlyCreatedDBObject(innerRef,true);
+                    var model=(BlockTableRecord)tx.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(db),OpenMode.ForWrite);
+                    foreach(double x in new[]{1000.0,2000.0,3000.0}){
+                        var outerRef=new BlockReference(new Point3d(x,500,0),outer.ObjectId){ScaleFactors=new Scale3d(3)};
+                        model.AppendEntity(outerRef);tx.AddNewlyCreatedDBObject(outerRef,true);
+                        if(x==3000)outerRef.Visible=false;
+                    }
+                    tx.Commit();
+                }
+                db.SaveAs(dwg,DwgVersion.Current);
+            }
+            HostApplicationServices.WorkingDatabase=previous;
+            string before=ReplayHash(dwg),report=BuildRevitPack(original,dwg);
+            PackIntegrity.VerifyPublished(dwg,dwg+".apxrevit.xml");
+            var manifest=XDocument.Load(dwg+".apxrevit.xml").Root;
+            var rows=manifest.Elements("image").OrderBy(e=>(double)e.Attribute("x")).ToArray();
+            if(rows.Length!=2)throw new InvalidOperationException("Expected two visible images from one shared nested definition.");
+            for(int i=0;i<2;i++){
+                double x=1360+i*1000,y=1220,w=240,h=180;
+                if(Math.Abs((double)rows[i].Attribute("x")-x)>1e-5||Math.Abs((double)rows[i].Attribute("y")-y)>1e-5||
+                   Math.Abs((double)rows[i].Attribute("width")-w)>1e-5||Math.Abs((double)rows[i].Attribute("height")-h)>1e-5)
+                    throw new InvalidOperationException("Nested WCS coordinate regression.");
+            }
+            if((string)rows[0].Attribute("instancePath")== (string)rows[1].Attribute("instancePath"))throw new InvalidOperationException("Instance paths are not unique.");
+            if(ReplayHash(dwg)!=before)throw new IOException("Nested source was changed.");
+            string geometry=Path.Combine(folder,(string)manifest.Attribute("folder"),(string)manifest.Attribute("geometry"));
+            using(var db=new Database(false,true)){
+                db.ReadDwgFile(geometry,FileOpenMode.OpenForReadAndAllShare,false,null);db.CloseInput(true);
+                using(var tx=db.TransactionManager.StartTransaction()){
+                    if(GraphicAssets.Scan(db,tx).Counts.Count!=0)throw new InvalidOperationException("Nested graphics remain in geometry.");
+                    var table=(BlockTable)tx.GetObject(db.BlockTableId,OpenMode.ForRead);
+                    var leaf=(BlockTableRecord)tx.GetObject(table["APX_TEST_LEAF"],OpenMode.ForRead);
+                    if(!leaf.Cast<ObjectId>().Any(id=>!id.IsErased&&tx.GetObject(id,OpenMode.ForRead) is Line))
+                        throw new InvalidOperationException("Unrelated line removed from nested definition.");
+                    tx.Commit();
+                }
+            }
+            File.WriteAllText(Path.Combine(folder,"PASS.txt"),report);
+            original.Editor.WriteMessage("\nAPXNESTEDTEST PASS: nested instance count, WCS transform, visibility, geometry retention and source SHA-256. "+folder);
+        }catch(System.Exception ex){
+            File.WriteAllText(Path.Combine(folder,"FAIL.txt"),ex.ToString());
+            original.Editor.WriteMessage("\nAPXNESTEDTEST FAIL: "+ex.Message+"\n"+folder);
+        }finally{HostApplicationServices.WorkingDatabase=previous;}
+    }
+}
+}
+''')
+edit("PackageContents.xml",[
+('<Command Global="APXVERSION" Local="APXVERSION"/>','<Command Global="APXVERSION" Local="APXVERSION"/><Command Global="APXNESTEDTEST" Local="APXNESTEDTEST"/>')
+])
 for file in ("BUILD_MSI.ps1","src/AP.Str.XClip.csproj","revit/AP.Str.SmartImport.csproj"):
     p=root/file;s=p.read_text(encoding="utf-8-sig");assert "1.14.8" in s;p.write_text(s.replace("1.14.8","1.14.9"),encoding="utf-8")
 print("Applied V1.14.9: nested instance discovery, WCS placement, isolated native rendering, verified OLE fallback, geometry-only removal.")
