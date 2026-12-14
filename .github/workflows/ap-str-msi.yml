@@ -27,6 +27,7 @@ on:
       - 'ap-str-ci/hatch_order_v157.py'
       - 'ap-str-ci/dense_hatch_v158.py'
       - 'ap-str-ci/hatch_display_v159.py'
+      - 'ap-str-ci/hatch_recovery_v160.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -201,6 +202,11 @@ jobs:
         run: |
           python ap-str-ci/hatch_display_v159.py ap-str-build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply V1.16.0 independent hatch display recovery
+        shell: pwsh
+        run: |
+          python ap-str-ci/hatch_recovery_v160.py ap-str-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: |
@@ -227,15 +233,15 @@ jobs:
         run: |
           & .\BUILD_MSI.ps1 -RequireAll -UseNuGet
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $msi = Get-Item 'MSI_OUTPUT\AP_STR_V1.15.9_FULL_x64.msi' -ErrorAction Stop
+          $msi = Get-Item 'MSI_OUTPUT\AP_STR_V1.16.0_FULL_x64.msi' -ErrorAction Stop
           $report = Get-Content -Raw ($msi.FullName + '.json') | ConvertFrom-Json
           if ($report.Coverage -ne 'FULL' -or $report.Targets.Count -ne 12) { throw 'Full target matrix not built.' }
           if ($msi.Length -lt 4096) { throw 'MSI output incomplete.' }
-      - name: Download previously released V1.15.8 MSI
+      - name: Download previously released V1.15.9 MSI
         uses: actions/download-artifact@v7
         with:
-          name: AP_STR_V1.15.8_FULL_x64
-          run-id: 49247141195
+          name: AP_STR_V1.15.9_FULL_x64
+          run-id: 49252257135
           github-token: ${{ github.token }}
           path: upgrade-baseline
       - name: Verify real MSI in-place upgrade and settings preservation
@@ -274,14 +280,14 @@ jobs:
             public static extern uint Related(string upgrade,uint reserved,uint index,StringBuilder product);
           }
           '@
-          $old=(Get-Item 'upgrade-baseline\AP_STR_V1.15.8_FULL_x64.msi').FullName
-          $new=(Get-Item 'ap-str-build\MSI_OUTPUT\AP_STR_V1.15.9_FULL_x64.msi').FullName
+          $old=(Get-Item 'upgrade-baseline\AP_STR_V1.15.9_FULL_x64.msi').FullName
+          $new=(Get-Item 'ap-str-build\MSI_OUTPUT\AP_STR_V1.16.0_FULL_x64.msi').FullName
           $logs=Join-Path $PWD 'upgrade-logs';New-Item $logs -ItemType Directory -Force|Out-Null
           $oldCode=Read-MsiProperty $old 'ProductCode'
           $newCode=Read-MsiProperty $new 'ProductCode'
           $upgrade=Read-MsiProperty $new 'UpgradeCode'
           if($oldCode -eq $newCode -or (Read-MsiProperty $old 'UpgradeCode') -ne $upgrade){throw 'Invalid major upgrade identity'}
-          if((Read-MsiProperty $new 'ProductVersion') -ne '1.15.9'){throw 'Invalid MSI ProductVersion'}
+          if((Read-MsiProperty $new 'ProductVersion') -ne '1.16.0'){throw 'Invalid MSI ProductVersion'}
           Write-Host "MSI identity: old=$oldCode new=$newCode upgrade=$upgrade"
           Install-Msi $old (Join-Path $logs 'old.log')
           if([APXMsiState]::State($oldCode) -ne 5){throw 'Baseline MSI not installed for this user'}
@@ -299,11 +305,11 @@ jobs:
           if(Test-Path $legacy){throw 'Legacy root DLL was not removed'}
           if((Get-FileHash $pref).Hash -ne $prefHash){throw 'Revit preferences were modified'}
           if((Get-ItemProperty $key).LastOutputDirectory -ne 'TEST-PRESERVE'){throw 'CAD preferences were modified'}
-          $report=Get-Content 'ap-str-build\MSI_OUTPUT\AP_STR_V1.15.9_FULL_x64.msi.json' -Raw|ConvertFrom-Json
+          $report=Get-Content 'ap-str-build\MSI_OUTPUT\AP_STR_V1.16.0_FULL_x64.msi.json' -Raw|ConvertFrom-Json
           foreach($t in $report.Targets){
             $dll=if($t.Kind -eq 'AutoCAD'){Join-Path $bundle "Contents\$($t.Year)\AP.Str.XClip.dll"}else{Join-Path $env:APPDATA "Autodesk\Revit\Addins\$($t.Year)\AP.Str.SmartImport.dll"}
             if((Get-FileHash -LiteralPath $dll).Hash -ne $t.SHA256){throw "Installed DLL mismatch: $dll"}
-            if([Diagnostics.FileVersionInfo]::GetVersionInfo($dll).FileVersion -notin @('1.15.9','1.15.9.0')){throw "Installed DLL version mismatch: $dll"}
+            if([Diagnostics.FileVersionInfo]::GetVersionInfo($dll).FileVersion -notin @('1.16.0','1.16.0.0')){throw "Installed DLL version mismatch: $dll"}
           }
           $oldState=[APXMsiState]::State($oldCode)
           $newState=[APXMsiState]::State($newCode)
@@ -319,18 +325,18 @@ jobs:
           }
           Write-Host "Related products: $($related -join ', ')"
           if($related.Count -ne 1 -or $related[0] -ne $newCode){throw 'Expected exactly one current AP-STR MSI product by UpgradeCode'}
-          Write-Host 'PASS: installed V1.15.8 then upgraded to V1.15.9; 12 DLL hashes and preferences verified; legacy root DLL removed.'
+          Write-Host 'PASS: installed V1.15.9 then upgraded to V1.16.0; 12 DLL hashes and preferences verified; legacy root DLL removed.'
       - name: Publish installer artifact
         uses: actions/upload-artifact@v6
         with:
-          name: AP_STR_V1.15.9_FULL_x64
-          path: ap-str-build/MSI_OUTPUT/AP_STR_V1.15.9_FULL_x64.msi*
+          name: AP_STR_V1.16.0_FULL_x64
+          path: ap-str-build/MSI_OUTPUT/AP_STR_V1.16.0_FULL_x64.msi*
           if-no-files-found: error
       - name: Publish diagnostic logs
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: AP_STR_V1.15.9_build_logs
+          name: AP_STR_V1.16.0_build_logs
           path: |
             ap-str-build/msi-build/**/BUILD_MSI.log
             ap-str-build/msi-build/**/BUILD_REPORT.json
