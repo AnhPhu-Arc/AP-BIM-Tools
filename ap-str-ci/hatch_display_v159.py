@@ -61,15 +61,25 @@ edit("src/RevitHatchFidelity.cs",[
                         tr.Commit();
                         foreach(var pair in displayLayers)report.DisplayLayers[pair.Key]=pair.Value;
                         report.Preserved++;continue;'''),
+('var appended=new ObjectIdCollection();\n                    double minDotMm=',
+ 'var appended=new ObjectIdCollection();\n                    ObjectId vectorLayer=ObjectId.Null,dotLayer=ObjectId.Null;\n                    double minDotMm='),
 ('output.Visible=h.Visible;output.LinetypeId=db.ContinuousLinetype;',
  '''output.Visible=h.Visible;output.LinetypeId=db.ContinuousLinetype;
-                        output.LayerId=HatchDisplayLayers.Get(db,tr,h.LayerId,output is Line?"V":"D",displayLayers);
+                        if(output is Line){
+                            if(vectorLayer.IsNull)vectorLayer=HatchDisplayLayers.Get(db,tr,h.LayerId,"V",displayLayers);
+                            output.LayerId=vectorLayer;
+                        }else{
+                            if(dotLayer.IsNull)dotLayer=HatchDisplayLayers.Get(db,tr,h.LayerId,"D",displayLayers);
+                            output.LayerId=dotLayer;
+                        }
                         if(output is Line&&output.LayerId!=h.LayerId)output.LineWeight=LineWeight.LineWeight000;'''),
 ('report.Converted++;if(pass==1)report.StoredRecovered++;',
  'foreach(var pair in displayLayers)report.DisplayLayers[pair.Key]=pair.Value;\n                    report.Converted++;if(pass==1)report.StoredRecovered++;')
 ])
 edit("src/RevitPack.cs",[
 ('new XAttribute("hatchEngine","1.15.8")','new XAttribute("hatchEngine","1.15.9")'),
+('if((hatchReport.Converted>0||hatchReport.ExistingPoints>0)&&geometry.Length==0)',
+ 'if((hatchReport.Converted>0||hatchReport.ExistingPoints>0||hatchReport.DisplayLayers.Count>0)&&geometry.Length==0)'),
 ('new XElement("hatchDiagnostics",hatchReport.Notes.Select(note=>new XElement("note",note))),rows)',
  'new XElement("hatchDiagnostics",hatchReport.Notes.Select(note=>new XElement("note",note))),new XElement("hatchDisplayLayers",hatchReport.DisplayLayers.OrderBy(pair=>pair.Key).Select(pair=>new XElement("layer",new XAttribute("name",pair.Key),new XAttribute("source",pair.Value)))),rows)')
 ])
