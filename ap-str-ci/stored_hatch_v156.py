@@ -56,8 +56,8 @@ internal static class StoredHatchPolicy {
                 var list=new List<Family>();
                 for(int j=0;j<n;j++){
                     var f=new Family{Angle=read(53)*Math.PI/180,Base=new P(read(43),read(44)),Offset=new P(read(45),read(46))};
-                    int count=(int)read(79);
-                    if(count<0||count>4096||fields[i-1].Value.Trim()!=count.ToString(CultureInfo.InvariantCulture))throw new InvalidDataException("Invalid dash count.");
+                    double rawCount=read(79);int count=(int)rawCount;
+                    if(rawCount<0||rawCount>4096||rawCount!=count)throw new InvalidDataException("Invalid dash count.");
                     f.Dashes=new double[count];for(int k=0;k<count;k++)f.Dashes[k]=read(49);
                     list.Add(f);
                 }
@@ -193,7 +193,7 @@ internal static class StoredHatchFallback {
         for(int i=0;i<h.NumberOfLoops;i++){
             var loop=h.GetLoopAt(i);var points=new List<P>();
             if(loop.IsPolyline){
-                var vertices=loop.Polyline.Cast<BulgeVertex>().ToArray();
+                var vertexList=new List<BulgeVertex>();foreach(BulgeVertex vertex in loop.Polyline)vertexList.Add(vertex);var vertices=vertexList.ToArray();
                 if(vertices.Length<2)throw new InvalidDataException("Invalid polyline loop.");
                 points.Add(Pt(vertices[0].Vertex));
                 for(int j=0;j<vertices.Length;j++)Bulge(points,Pt(vertices[j].Vertex),Pt(vertices[(j+1)%vertices.Length].Vertex),vertices[j].Bulge,tol);
@@ -291,6 +291,26 @@ edit("src/ReleaseDiagnostics.cs",[
 ('var timing=System.Linq.Enumerable.FirstOrDefault(lines,l=>l.StartsWith("Pack performance:",StringComparison.Ordinal));','var timing=System.Linq.Enumerable.FirstOrDefault(lines,l=>l.StartsWith("Pack performance:",StringComparison.Ordinal));\n            var hatchWarning=System.Linq.Enumerable.FirstOrDefault(lines,l=>l.StartsWith("WARNING: Hatch fidelity incomplete",StringComparison.Ordinal));'),
 ('+(timing==null?"":"\\n"+timing)+"\\nFull diagnostics: F2.";','+(timing==null?"":"\\n"+timing)+(hatchWarning==null?"":"\\n"+hatchWarning)+"\\nFull diagnostics: F2.";')
 ])
+# Report the exact geometry pack used by Revit. An old or incomplete
+# pack must never be mistaken for a verified V1.15.6 hatch recovery.
+edit("revit/SmartImport.cs",[
+('sealed class Pack {internal string Geometry,GeometryHash,Layer,Units;','sealed class Pack {internal string Geometry,GeometryHash,Layer,Units,HatchStatus;'),
+('var p=new Pack{Units=Attr(root,"units"),Layer=Attr(root,"controlLayer"),X=Num(root,"controlX"),Y=Num(root,"controlY"),L=Num(root,"controlLength")};',
+'''var p=new Pack{Units=Attr(root,"units"),Layer=Attr(root,"controlLayer"),X=Num(root,"controlX"),Y=Num(root,"controlY"),L=Num(root,"controlLength")};
+        var hatchEngine=(string)root.Attribute("hatchEngine");
+        if(hatchEngine==null)p.HatchStatus="Hatch: older pack; use Update pack in AutoCAD for current hatch recovery.";
+        else{
+            int converted=(int?)root.Attribute("hatchConverted")??0,stored=(int?)root.Attribute("hatchStoredRecovered")??0;
+            int retained=(int?)root.Attribute("hatchUnconverted")??0,small=(int?)root.Attribute("smallDotGlyphs")??0;
+            p.HatchStatus="Hatch engine "+hatchEngine+": converted="+converted+", stored recovery="+stored+", retained="+retained+", small glyphs="+small;
+            if(retained>0||small>0)p.HatchStatus+=". WARNING: hatch fidelity not fully verified.";
+        }'''),
+(r'+"\nImages embedded in RVT: "+images.Count',r'+"\n"+p.HatchStatus+"\nImages embedded in RVT: "+images.Count')
+])
+# The base host-independent test harness does not import collections.
+p=root/"tests/Program.cs";s=p.read_text(encoding="utf-8-sig")
+if "using System.Collections.Generic;" not in s:s="using System.Collections.Generic;\n"+s
+p.write_text(s,encoding="utf-8")
 edit("tests/DepthRegression.csproj",[
 ('<Compile Include="../src/ReplayCase.cs" Link="ReplayCase.cs"/>','<Compile Include="../src/ReplayCase.cs" Link="ReplayCase.cs"/><Compile Include="../src/StoredHatchPolicy.cs" Link="StoredHatchPolicy.cs"/>')
 ])
