@@ -186,7 +186,8 @@ internal static partial class NativeBitmap {
 ''')
 edit("src/OriginalImageRecovery.cs",[
 ('Where(p=>SupportedExtension(Path.GetExtension(p)))','Where(p=>SupportedExtension(Path.GetExtension(p))||ExtraExtension(Path.GetExtension(p)))'),
-('if(catalog!=null)foreach(var path in catalog.Files){','if(catalog!=null)foreach(var path in catalog.Files.Where(p=>SupportedExtension(Path.GetExtension(p)))){')
+('if(catalog!=null)foreach(var path in catalog.Files){','if(catalog!=null)foreach(var path in catalog.Files.Where(p=>SupportedExtension(Path.GetExtension(p)))){'),
+('if(best==null&&native.Count==0){foreach(var encoded in EncodedPictures(payload))','if(best==null&&native.Count==0&&OleCompoundStreams.Read(payload,true).Count==0){foreach(var encoded in EncodedPictures(payload))')
 ])
 p=root/"src/RevitPack.cs";s=p.read_text(encoding="utf-8-sig")
 a=s.index('                                string bitmapDiagnostic="no OLE bitmap payload";')
