@@ -1,0 +1,4 @@
+AP-STR 1.17.0 Live Update MSI
+Install the MSI while AutoCAD/Revit are open. It installs an isolated payload and native .NET Framework Update Center; no PowerShell script is executed on your computer.
+Start Menu > AP-STR Live Update 1.17.0 > 1 Stage. Existing add-in DLLs and manifests stay untouched. Close only the host you wish to activate, select 2, host, version 1.17.0, then start that host again. Do not launch host during activation/rollback/recovery. Rollback 3, recovery 4.
+No hot reload. No publisher signature yet; Windows application allowlisting may still apply. SHA256 is integrity, not signature. Do not mix this channel with classic MSI repair/upgrade/uninstall or older script manager; restore original manifests first. MSI removal removes the installed seed/manager, not the staged DLLs or active manifests. Roll back before uninstall if you want to return to legacy. Actual Autodesk runtime tests not included.

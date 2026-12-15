@@ -1,0 +1,54 @@
+name: AP-STR Live Update MSI
+on:
+  push:
+    branches: [ap-str-smart-import-msi]
+    paths:
+      - 'ap-str-live-msi/**'
+      - '.github/workflows/ap-str-live-msi.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  live-msi:
+    if: github.ref == 'refs/heads/ap-str-smart-import-msi'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: AP_STR_V1.17.0_LIVE_UPDATE
+          run-id: 49477264751
+          github-token: ${{ github.token }}
+          path: live-payload
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP\ap-str-wix"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP\ap-str-wix" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build native executable and independent Live Update MSI
+        shell: powershell
+        run: |
+          & .\ap-str-live-msi\Build.ps1
+      - name: Test real MSI and locked legacy DLL, activation and rollback
+        shell: powershell
+        run: |
+          & .\ap-str-live-msi\Test.ps1
+      - name: Publish Live Update MSI
+        uses: actions/upload-artifact@v6
+        with:
+          name: AP_STR_V1.17.0_LIVE_UPDATE_MSI_x64
+          path: live-msi-output/*.msi
+          if-no-files-found: error
+      - name: Publish diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: AP_STR_LIVE_MSI_logs
+          path: live-msi-output/*.log
+          if-no-files-found: ignore
