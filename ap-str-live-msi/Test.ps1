@@ -38,3 +38,7 @@ foreach($y in 2023..2027){if(Test-Path (Join-Path $env:APPDATA "Autodesk\Revit\A
 & $exe --activate AutoCAD 1.17.0
 if($LASTEXITCODE -eq 0 -or (Get-FileHash $manifest).Hash -ne $mh){throw 'Tamper rejection failed'}
 Write-Host 'PASS: actual MSI, locked legacy DLL staging, both host manifest switches, rollback, checksum rejection. Autodesk runtime not tested.'
+# The intentional negative test returned a nonzero native exit code.
+# All assertions above must pass before resetting the workflow exit code.
+exit 0
+
