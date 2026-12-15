@@ -8,13 +8,13 @@ $root=Join-Path $env:LOCALAPPDATA 'AP-STR\LiveUpdate'
 $bundle=Join-Path $env:APPDATA 'Autodesk\ApplicationPlugins\AP_STR_XClipCleaner.bundle'
 $addin=Join-Path $env:APPDATA 'Autodesk\Revit\Addins'
 $utf8=New-Object System.Text.UTF8Encoding($false)
-function Dir($p){[void][IO.Directory]::CreateDirectory($p)}
+function Ensure-Directory($p){[void][IO.Directory]::CreateDirectory($p)}
 function Hash($p){(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash}
 function Ver($v){if($v -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}$'){throw 'Invalid version'}}
 function Atomic($p,[byte[]]$bytes){
- Dir (Split-Path $p)
+ Ensure-Directory (Split-Path $p)
  $tmp=$p+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
- try{[IO.File]::WriteAllBytes($tmp,$bytes);if([IO.File]::Exists($p)){[IO.File]::Replace($tmp,$p,$null)}else{[IO.File]::Move($tmp,$p)}}finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
+ try{[IO.File]::WriteAllBytes($tmp,$bytes);if([IO.File]::Exists($p)){$bak=$tmp+'.bak';[IO.File]::Replace($tmp,$p,$bak);[IO.File]::Delete($bak)}else{[IO.File]::Move($tmp,$p)}}finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
 }
 function Save-Json($p,$o){Atomic $p ($utf8.GetBytes(($o|ConvertTo-Json -Depth 12)))}
 function Load-Json($p){Get-Content -LiteralPath $p -Raw|ConvertFrom-Json}
@@ -45,7 +45,7 @@ function Dll-Path($v,$p){
 }
 function Immutable($src,$dst,$sha){
  if(Test-Path -LiteralPath $dst){if((Hash $dst) -ne $sha){throw "Version collision: $dst"};return}
- Dir (Split-Path $dst)
+ Ensure-Directory (Split-Path $dst)
  $tmp=$dst+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
  try{[IO.File]::Copy($src,$tmp);if((Hash $tmp) -ne $sha){throw 'Copy verification failed'};[IO.File]::Move($tmp,$dst)}finally{if(Test-Path -LiteralPath $tmp){Remove-Item -LiteralPath $tmp -Force}}
 }
@@ -141,7 +141,7 @@ function Status{
  if(Test-Path $versions){Get-ChildItem $versions -Directory|Where-Object{Test-Path (Join-Path $_.FullName 'ready.json')}|ForEach-Object{Write-Host "Staged: $($_.Name)"}}
  Write-Host 'Selected version is not necessarily the DLL loaded in a running host.'
 }
-Dir $root
+Ensure-Directory $root
 $lock=[IO.File]::Open((Join-Path $root 'update.lock'),'OpenOrCreate','ReadWrite','None')
 try{
  switch($Action){
