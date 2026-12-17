@@ -34,9 +34,33 @@ namespace APSTR.LiveMsi {
  static string Base(string v){Version(v);return Path.Combine(Root,"Versions",v);}
  static string State(string h){Host(h);return Path.Combine(Root,h+".state.json");}
  static string Pending(string h){Host(h);return Path.Combine(Root,h+".pending.json");}
- static void Idle(string h){
+ static bool Running(string h){
   Host(h);string[] names=h=="AutoCAD"?new[]{"acad","acadlt","accoreconsole"}:new[]{"Revit"};
-  foreach(string n in names){var processes=Process.GetProcessesByName(n);try{Need(processes.Length==0,h+" is running. Close only this host before activation or rollback. No process was stopped.");}finally{foreach(var p in processes)p.Dispose();}}
+  foreach(string n in names){var processes=Process.GetProcessesByName(n);try{if(processes.Length>0)return true;}finally{foreach(var p in processes)p.Dispose();}}
+  return false;
+ }
+ static void Idle(string h){Need(!Running(h),h+" is running. Close only this host before activation or rollback. No process was stopped.");}
+ static string Deferred(string h){Host(h);return Path.Combine(Root,h+".deferred.json");}
+ static void ClearDeferred(string h){if(File.Exists(Deferred(h)))File.Delete(Deferred(h));}
+ static void Install(){
+  Stage();
+  var m=Read<Payload>(Path.Combine(Source,"payload.json"));
+  foreach(string h in new[]{"AutoCAD","Revit"}){
+   if(File.Exists(Pending(h))||Running(h)){
+    Save(Deferred(h),new{Version=m.Version});
+    Console.WriteLine(h+" activation deferred; existing registration untouched.");
+    continue;
+   }
+   try{Activate(h,m.Version);}
+   catch(InvalidOperationException){if(!Running(h))throw;Save(Deferred(h),new{Version=m.Version});}
+  }
+ }
+ static void ApplyDeferred(){
+  foreach(string h in new[]{"AutoCAD","Revit"}){
+   if(!File.Exists(Deferred(h)))continue;
+   if(Running(h)||File.Exists(Pending(h))){Console.WriteLine(h+" remains pending; close host or recover interrupted switch.");continue;}
+   var d=Read<Payload>(Deferred(h));Activate(h,d.Version);
+  }
  }
  static string[] Expected(){
   var e=new List<string>{"CAD/PackageContents.xml"};
@@ -115,16 +139,23 @@ namespace APSTR.LiveMsi {
    Console.WriteLine(h+" selected "+label+". Effective on next launch.");
   }catch{try{Recover(h);}catch(Exception e){Console.WriteLine("Recovery pending: "+e.Message);}throw;}
  }
- static void Activate(string h,string v){Idle(h);Switch(h,Manifests(h,v),v);}
- static void Rollback(string h){Idle(h);var s=Read<Selection>(State(h));Switch(h,s.PreviousFiles,s.Previous);}
+ static void Activate(string h,string v){
+  Idle(h);Need(!File.Exists(Pending(h)),"Recover interrupted switch first.");
+  var files=Manifests(h,v);
+  bool same=files.All(f=>File.Exists(f.Path)&&Convert.ToBase64String(File.ReadAllBytes(f.Path))==f.Bytes);
+  if(!same)Switch(h,files,v);else Console.WriteLine(h+" already registered "+v+"; rollback history preserved.");
+  ClearDeferred(h);
+ }
+ static void Rollback(string h){Idle(h);var s=Read<Selection>(State(h));Switch(h,s.PreviousFiles,s.Previous);ClearDeferred(h);}
  static void Status(){
   foreach(string h in new[]{"AutoCAD","Revit"})Console.WriteLine(h+" selected: "+(File.Exists(State(h))?Read<Selection>(State(h)).Active:"Legacy / untracked")+"; recovery pending: "+File.Exists(Pending(h)));
   string dir=Path.Combine(Root,"Versions");if(Directory.Exists(dir))foreach(string v in Directory.GetDirectories(dir))if(File.Exists(Path.Combine(v,"ready.json")))Console.WriteLine("Staged: "+Path.GetFileName(v));
+  foreach(string h in new[]{"AutoCAD","Revit"})if(File.Exists(Deferred(h)))Console.WriteLine(h+" activation pending: "+Read<Payload>(Deferred(h)).Version);
   Console.WriteLine("Selected version is not necessarily loaded in an already open host.");
  }
  static void Menu(){
-  while(true){Status();Console.WriteLine("1 Stage installed update | 2 Activate | 3 Rollback | 4 Recover | Q Quit");var choice=Console.ReadLine();if(choice==null||choice.Equals("Q",StringComparison.OrdinalIgnoreCase))return;
-   try{if(choice=="1")Stage();else if(choice=="2"||choice=="3"||choice=="4"){
+  while(true){Status();Console.WriteLine("1 Stage installed update | 2 Activate | 3 Rollback | 4 Recover | 5 Apply pending activations | Q Quit");var choice=Console.ReadLine();if(choice==null||choice.Equals("Q",StringComparison.OrdinalIgnoreCase))return;
+   try{if(choice=="1")Stage();else if(choice=="5")ApplyDeferred();else if(choice=="2"||choice=="3"||choice=="4"){
     Console.Write("AutoCAD or Revit: ");string h=Console.ReadLine();Host(h);
     if(choice=="2"){Console.Write("Staged version: ");Activate(h,Console.ReadLine());}else if(choice=="3")Rollback(h);else Recover(h);
    }}catch(Exception e){Console.WriteLine("ERROR: "+e.Message);}
@@ -132,7 +163,7 @@ namespace APSTR.LiveMsi {
  }
  static int Main(string[] args){
   try{Directory.CreateDirectory(Root);using(var l=File.Open(Path.Combine(Root,"update.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)){
-   if(args.Length==0)Menu();else if(args[0]=="--stage")Stage();else if(args[0]=="--status")Status();else if(args[0]=="--activate"&&args.Length==3)Activate(args[1],args[2]);else if(args[0]=="--rollback"&&args.Length==2)Rollback(args[1]);else if(args[0]=="--recover"&&args.Length==2)Recover(args[1]);else throw new ArgumentException("Invalid arguments");
+   if(args.Length==0)Menu();else if(args[0]=="--install")Install();else if(args[0]=="--apply-pending")ApplyDeferred();else if(args[0]=="--stage")Stage();else if(args[0]=="--status")Status();else if(args[0]=="--activate"&&args.Length==3)Activate(args[1],args[2]);else if(args[0]=="--rollback"&&args.Length==2)Rollback(args[1]);else if(args[0]=="--recover"&&args.Length==2)Recover(args[1]);else throw new ArgumentException("Invalid arguments");
   }return 0;}catch(Exception e){Console.Error.WriteLine(e.ToString());if(args.Length==0){Console.WriteLine("Press Enter to exit.");Console.ReadLine();}return 1;}
  }
  }

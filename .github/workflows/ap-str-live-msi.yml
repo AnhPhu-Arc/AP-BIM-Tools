@@ -42,7 +42,7 @@ jobs:
       - name: Publish Live Update MSI
         uses: actions/upload-artifact@v6
         with:
-          name: AP_STR_V1.17.0_LIVE_UPDATE_MSI_x64
+          name: AP_STR_V1.17.1_LIVE_UPDATE_MSI_x64
           path: live-msi-output/*.msi
           if-no-files-found: error
       - name: Publish diagnostic logs
