@@ -568,6 +568,7 @@ namespace CadSheetExport {
     ds.Dimgap=ClampDimProportion(ds.Dimgap*scale,h,0.25,0.45,0.30,true,false);
     ds.Dimdli=PaperLength(ds.Dimdli,scale,7.5,30);
     ds.Dimcen=PaperLength(ds.Dimcen,scale,0,15);
+    ds.Dimfxlen=ClampDimProportion(ds.Dimfxlen*scale,h,0.8,4.0,1.5,false,true);
     updated++;
    }
    if(updated>0&&say!=null)say("PAPER DIMSTYLE NORMALIZED | count="+updated);
@@ -581,7 +582,7 @@ namespace CadSheetExport {
    bool annotative=d.Annotative==AnnotativeStates.True;
    double overall=d.Dimscale;
    if(annotative||overall<=0||double.IsNaN(overall)||double.IsInfinity(overall))overall=1;
-   double ht=d.Dimtxt,asz=d.Dimasz,exe=d.Dimexe,exo=d.Dimexo,gap=d.Dimgap,dli=d.Dimdli,cen=d.Dimcen,tick=d.Dimtsz,dle=d.Dimdle;
+   double ht=d.Dimtxt,asz=d.Dimasz,exe=d.Dimexe,exo=d.Dimexo,gap=d.Dimgap,dli=d.Dimdli,cen=d.Dimcen,tick=d.Dimtsz,dle=d.Dimdle,fxl=d.Dimfxlen;
    NormalizeFixedDimText(d,tr,ref ht);
    double nominal=ht*overall;
    // A source dim that was already projected correctly needs no arbitrary
@@ -594,11 +595,12 @@ namespace CadSheetExport {
    d.Annotative=AnnotativeStates.False;
    d.Dimscale=1;
    d.Dimtxt=wanted;
+   ApplyBoldTick(d,tr,wanted);
    NormalizePaperDimAccessories(d,tr,tick,asz,gap,graphicFactor,wanted);
    NormalizeWitnessLines(d,tr,exe,exo,dle,graphicFactor,wanted);
-   ApplyBoldTick(d,tr,wanted);
    d.Dimdli=PaperLength(dli,graphicFactor,7.5,30);
    d.Dimcen=PaperLength(cen,graphicFactor,0,15);
+   if(d.DimfxlenOn)d.Dimfxlen=ClampDimProportion(fxl*graphicFactor,wanted,0.8,4.0,1.5,false,true);
    d.Dimlfac=lfac;
    if((d.DimensionText??"")!=original)d.DimensionText=original;
    if(resize)d.ResetTextDefinedSize();
@@ -611,9 +613,10 @@ namespace CadSheetExport {
     if(corrected!=original)d.DimensionText=corrected;
     d.ResetTextDefinedSize();
     d.Dimtxt=DefaultPaperDimHeight;
+    ApplyBoldTick(d,tr,DefaultPaperDimHeight);
     NormalizePaperDimAccessories(d,tr,tick,asz,gap,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
     NormalizeWitnessLines(d,tr,exe,exo,dle,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
-    ApplyBoldTick(d,tr,DefaultPaperDimHeight);
+    if(d.DimfxlenOn)d.Dimfxlen=ClampDimProportion(fxl*graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight,0.8,4.0,1.5,false,true);
     d.Dimscale=1;d.Dimlfac=lfac;
     d.RecomputeDimensionBlock(true);
     glyph=DimGlyphHeight(d,tr);
