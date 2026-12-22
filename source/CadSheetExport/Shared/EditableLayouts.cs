@@ -104,6 +104,76 @@ namespace CadSheetExport {
     return d.Dimtsz>0||(IsTickArrow(data.Dimsah?data.Dimblk1:data.Dimblk,tr)&&IsTickArrow(data.Dimsah?data.Dimblk2:data.Dimblk,tr));
    }
   }
+  static bool IsAngularDimension(Dimension d){
+   return d is LineAngularDimension2||d is Point3AngularDimension;
+  }
+  static bool NeedsRevitUnitDimLfacReset(double lfac){
+   return lfac>1.0+1e-6||DimNear(Math.Abs(lfac),304.8);
+  }
+  // Revit often exports mm drawings (INSUNITS=Millimeters) with feet-to-mm
+  // DIMLFAC=304.8 on DimStyles while baking mm text into cached *D blocks.
+  // Recomputing those blocks without resetting DIMLFAC multiplies values by 304.8.
+  // Guard genuine Feet/Inch drawings so their unit conversions remain intact.
+  static void NormalizeRevitUnitDimLfac(Database db,Transaction tr,Action<string> say=null,bool includeAllBlocks=true){
+   if(db.Insunits==UnitsValue.Feet||db.Insunits==UnitsValue.Inches)return;
+   var fixedStyles=new HashSet<ObjectId>();
+   var dst=(DimStyleTable)tr.GetObject(db.DimStyleTableId,OpenMode.ForRead);
+   foreach(ObjectId id in dst){
+    if(id.IsErased)continue;
+    var ds=tr.GetObject(id,OpenMode.ForRead) as DimStyleTableRecord;
+    if(ds==null||ds.IsDependent)continue;
+    if(NeedsRevitUnitDimLfacReset(ds.Dimlfac)){
+     double old=ds.Dimlfac;
+     if(!ds.IsWriteEnabled)ds.UpgradeOpen();
+     ds.Dimlfac=1.0;
+     fixedStyles.Add(id);
+     if(say!=null)say("DIMLFAC STYLE FIX | "+ds.Name+" | "+DimNum(old)+" -> 1");
+    }
+   }
+   var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+   var modelSpaceId=bt[BlockTableRecord.ModelSpace];
+   var blocks=new List<BlockTableRecord>();
+   var visited=new HashSet<ObjectId>();
+   void AddBlock(ObjectId bid){
+    if(bid.IsNull||bid.IsErased||!visited.Add(bid))return;
+    var btr=tr.GetObject(bid,OpenMode.ForRead) as BlockTableRecord;
+    if(btr==null||btr.IsFromExternalReference||btr.IsFromOverlayReference)return;
+    blocks.Add(btr);
+   }
+   AddBlock(modelSpaceId);
+   var ld=(DBDictionary)tr.GetObject(db.LayoutDictionaryId,OpenMode.ForRead);
+   foreach(DBDictionaryEntry entry in ld){
+    var layout=tr.GetObject(entry.Value,OpenMode.ForRead) as Layout;
+    if(layout!=null)AddBlock(layout.BlockTableRecordId);
+   }
+   if(includeAllBlocks){
+    foreach(ObjectId bid in bt){
+     var btr=tr.GetObject(bid,OpenMode.ForRead) as BlockTableRecord;
+     if(btr==null||btr.IsFromExternalReference||btr.IsFromOverlayReference||btr.IsAnonymous)continue;
+     AddBlock(bid);
+    }
+   }
+   int fixedEntities=0,recomputed=0;
+   foreach(var btr in blocks){
+    foreach(ObjectId eid in btr){
+     if(eid.IsErased)continue;
+     var d=EditEntity(tr,eid,OpenMode.ForRead) as Dimension;
+     if(d==null||IsAngularDimension(d))continue;
+     bool resetEntity=NeedsRevitUnitDimLfacReset(d.Dimlfac);
+     bool styleFixed=fixedStyles.Contains(d.DimensionStyle);
+     if(!resetEntity&&!styleFixed)continue;
+     if(!d.IsWriteEnabled)d.UpgradeOpen();
+     bool defaultText=d.UsingDefaultTextPosition;
+     Point3d textPos=d.TextPosition;
+     if(resetEntity){d.Dimlfac=1.0;fixedEntities++;}
+     if(!defaultText){d.TextPosition=textPos;d.UsingDefaultTextPosition=false;}
+     d.RecomputeDimensionBlock(true);
+     recomputed++;
+    }
+   }
+   if((fixedStyles.Count>0||fixedEntities>0||recomputed>0)&&say!=null)
+    say("DIMLFAC NORMALIZED | styles="+fixedStyles.Count+" | entities="+fixedEntities+" | recomputed="+recomputed);
+  }
   static NativeABDimState PreserveNativeABDim(Dimension d,Transaction tr,EditStats stats){
    var before=CaptureNativeABDim(d,tr);
    bool linear=d is RotatedDimension||d is AlignedDimension;
@@ -422,6 +492,9 @@ namespace CadSheetExport {
         throw new System.Exception("AB relative draw order repair failed | "+layoutName);
       }
      }
+     // Reset Revit feet-to-mm DIMLFAC=304.8 on metric drawings before
+     // capturing/preserving native dimensions.
+     NormalizeRevitUnitDimLfac(db,tr,say);
      // Include dimensions inside retained source blocks, not just direct
      // Model/Paper entities. Do not edit external Xrefs or global styles.
      foreach(var d in NativeABReachableDims(tr,ms,paper)){
@@ -1019,6 +1092,42 @@ namespace CadSheetExport {
          !DimNear(RawDimLength(d).Value,1200)||distance>1000)
        throw new System.Exception("AB real reported-scale DIM position fixture failed | distance="+DimNum(distance));
      }
+     tr.Abort();
+    }});
+   }
+   // Revit mm drawing exported with DIMLFAC=304.8 on style and explicit entity override.
+   using(var db=new Database(true,true)){
+    db.Insunits=UnitsValue.Millimeters;
+    InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+     var dst=(DimStyleTable)tr.GetObject(db.DimStyleTableId,OpenMode.ForWrite);
+     var ds=new DimStyleTableRecord{Name="AP_REVIT_3048",Dimlfac=304.8,Dimtxt=2.5,Dimscale=1};
+     var dsid=dst.Add(ds);tr.AddNewlyCreatedDBObject(ds,true);
+     var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+     var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+     var d1=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(6050,0,0),new Point3d(3025,400,0),"",dsid);
+     var d2=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(6050,0,0),new Point3d(3025,800,0),"",db.Dimstyle){Dimlfac=304.8};
+     ms.AppendEntity(d1);tr.AddNewlyCreatedDBObject(d1,true);
+     ms.AppendEntity(d2);tr.AddNewlyCreatedDBObject(d2,true);
+     NormalizeRevitUnitDimLfac(db,tr,say);
+     PreserveNativeABDim(d1,tr,new EditStats());
+     PreserveNativeABDim(d2,tr,new EditStats());
+     var dsCheck=(DimStyleTableRecord)tr.GetObject(dsid,OpenMode.ForRead);
+     if(!DimNear(dsCheck.Dimlfac,1)||!DimNear(d1.Dimlfac,1)||!DimNear(d2.Dimlfac,1)||
+        !DimNear(RawDimLength(d1).Value*d1.Dimlfac,6050)||!DimNear(RawDimLength(d2).Value*d2.Dimlfac,6050))
+      throw new System.Exception("AB Revit DIMLFAC=304.8 normalization fixture failed");
+     tr.Abort();
+    }});
+   }
+   // Genuine Feet drawing must retain DIMLFAC=304.8.
+   using(var db=new Database(true,true)){
+    db.Insunits=UnitsValue.Feet;
+    InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+     var dst=(DimStyleTable)tr.GetObject(db.DimStyleTableId,OpenMode.ForWrite);
+     var ds=new DimStyleTableRecord{Name="AP_GENUINE_FEET",Dimlfac=304.8};
+     var dsid=dst.Add(ds);tr.AddNewlyCreatedDBObject(ds,true);
+     NormalizeRevitUnitDimLfac(db,tr,say);
+     var dsCheck=(DimStyleTableRecord)tr.GetObject(dsid,OpenMode.ForRead);
+     if(!DimNear(dsCheck.Dimlfac,304.8))throw new System.Exception("Feet drawing DIMLFAC guard failed");
      tr.Abort();
     }});
    }

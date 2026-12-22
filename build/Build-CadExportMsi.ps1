@@ -1,7 +1,7 @@
 # Direct multi-host C# build and MSI packager for AP-BIM Tools Full & AP CAD Export Standalone.
 # Builds straight from source/AP.BimTools and source/CadSheetExport with zero patch scripts or bundled zips.
 param(
-  [string]$Version = '2.7.21',
+  [string]$Version = '2.7.22',
   [ValidateSet('All', 'Standalone', 'Full')][string]$Edition = 'All',
   [string]$WorkDir = $(if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'ap-cad-build' } else { Join-Path (Get-Location).Path '.build-work' }),
   [switch]$SkipTests,

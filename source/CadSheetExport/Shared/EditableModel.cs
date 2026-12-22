@@ -1024,6 +1024,28 @@ namespace CadSheetExport {
     }
     tr.Abort(); // fixture never changes project drawings
    }});
+   // Model C Revit DIMLFAC=304.8 regression: normalize BEFORE viewport projection,
+   // then project at 1:100 so DimStyle stays 1.0 and entity LFAC becomes 100.0 (6050 mm).
+   using(var cdb=new Database(true,true)){
+    cdb.Insunits=UnitsValue.Millimeters;
+    InDb(cdb,()=>{using(var ctr=cdb.TransactionManager.StartTransaction()){
+     var cdst=(DimStyleTable)ctr.GetObject(cdb.DimStyleTableId,OpenMode.ForWrite);
+     var cds=new DimStyleTableRecord{Name="AP_C_REVIT_3048",Dimlfac=304.8,Dimtxt=250,Dimscale=1};
+     var cdsid=cdst.Add(cds);ctr.AddNewlyCreatedDBObject(cds,true);
+     var cbt=(BlockTable)ctr.GetObject(cdb.BlockTableId,OpenMode.ForRead);
+     var cms=(BlockTableRecord)ctr.GetObject(cbt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+     var cd=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(6050,0,0),new Point3d(3025,400,0),"",cdsid);
+     cms.AppendEntity(cd);ctr.AddNewlyCreatedDBObject(cd,true);
+     cd.Annotative=AnnotativeStates.False;cd.RecomputeDimensionBlock(true);
+     NormalizeRevitUnitDimLfac(cdb,ctr,say);
+     EditTransform(cd,Matrix3d.Scaling(0.01,Point3d.Origin),ctr);
+     NormalizePaperDimension(cd,ctr,new EditStats());
+     var cdsCheck=(DimStyleTableRecord)ctr.GetObject(cdsid,OpenMode.ForRead);
+     if(!DimNear(cdsCheck.Dimlfac,1)||!DimNear(RawDimLength(cd).Value,60.5)||!DimNear(cd.Dimlfac,100)||!DimNear(RawDimLength(cd).Value*cd.Dimlfac,6050))
+      throw new System.Exception("Model C Revit DIMLFAC=304.8 projection fixture failed | style="+DimNum(cdsCheck.Dimlfac)+" | raw="+DimNum(RawDimLength(cd).Value)+" | lfac="+DimNum(cd.Dimlfac));
+     ctr.Abort();
+    }});
+   }
    say("PASS: physical line trim, native crossing MText, uniform grid and dimension appearance/value fixtures");
    PersistedDimProbe(say);
    RelativeOrderProbe(say);

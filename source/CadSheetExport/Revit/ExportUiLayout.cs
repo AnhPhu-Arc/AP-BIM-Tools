@@ -89,4 +89,62 @@ namespace CadSheetExport {
    settingsHeight+=line+9+controlHeight;Settings.Height=settingsHeight;ResizeSettings();
   }
  }
+ internal sealed class ExportSuccessDialog : WF.Form {
+  internal readonly WF.Button OpenFolderButton, CloseButton;
+  internal readonly WF.TextBox SummaryBox, FolderBox;
+  internal readonly WF.TableLayoutPanel Root, ButtonRow;
+  readonly Action<string> openAction;
+  readonly string outputFolder;
+  internal ExportSuccessDialog(string summary,string folder,Action<string> openFolder=null){
+   outputFolder=folder??"";
+   openAction=openFolder??DefaultOpenFolder;
+   Text="Hoàn tất xuất CAD";
+   Font=new Font("Segoe UI",10);
+   AutoScaleMode=WF.AutoScaleMode.Font;
+   StartPosition=WF.FormStartPosition.CenterParent;
+   FormBorderStyle=WF.FormBorderStyle.Sizable;
+   MaximizeBox=false;MinimizeBox=false;
+   ClientSize=new Size(560,240);
+   MinimumSize=new Size(440,210);
+   int line=Math.Max(16,Font.Height);
+   int btnH=Math.Max(34,line+16);
+   Root=new WF.TableLayoutPanel{Dock=WF.DockStyle.Fill,ColumnCount=1,RowCount=5,Padding=new WF.Padding(14)};
+   Root.ColumnStyles.Add(new WF.ColumnStyle(WF.SizeType.Percent,100));
+   Root.RowStyles.Add(new WF.RowStyle(WF.SizeType.AutoSize));
+   Root.RowStyles.Add(new WF.RowStyle(WF.SizeType.Percent,100));
+   Root.RowStyles.Add(new WF.RowStyle(WF.SizeType.AutoSize));
+   Root.RowStyles.Add(new WF.RowStyle(WF.SizeType.AutoSize));
+   Root.RowStyles.Add(new WF.RowStyle(WF.SizeType.Absolute,btnH+12));
+   Root.Controls.Add(new WF.Label{Text="Xuất CAD thành công:",AutoSize=true,Margin=new WF.Padding(0,0,0,4)},0,0);
+   SummaryBox=new WF.TextBox{Text=summary??"",Multiline=true,ReadOnly=true,ScrollBars=WF.ScrollBars.Vertical,Dock=WF.DockStyle.Fill,BackColor=SystemColors.Window,Margin=new WF.Padding(0,0,0,8)};
+   Root.Controls.Add(SummaryBox,0,1);
+   Root.Controls.Add(new WF.Label{Text="Thư mục đầu ra:",AutoSize=true,Margin=new WF.Padding(0,0,0,2)},0,2);
+   FolderBox=new WF.TextBox{Text=outputFolder,ReadOnly=true,Dock=WF.DockStyle.Fill,BackColor=SystemColors.Window,Margin=new WF.Padding(0,0,0,8)};
+   Root.Controls.Add(FolderBox,0,3);
+   ButtonRow=new WF.TableLayoutPanel{Dock=WF.DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new WF.Padding(0,4,0,0)};
+   ButtonRow.ColumnStyles.Add(new WF.ColumnStyle(WF.SizeType.Percent,52));
+   ButtonRow.ColumnStyles.Add(new WF.ColumnStyle(WF.SizeType.Percent,48));
+   OpenFolderButton=new WF.Button{Text="Mở thư mục",Dock=WF.DockStyle.Fill,Margin=new WF.Padding(0,0,6,0),Enabled=!string.IsNullOrWhiteSpace(outputFolder)};
+   CloseButton=new WF.Button{Text="Đóng",Dock=WF.DockStyle.Fill,Margin=new WF.Padding(6,0,0,0),DialogResult=WF.DialogResult.Cancel};
+   OpenFolderButton.Click+=(s,e)=>{
+    try{openAction(outputFolder);}catch(Exception ex){WF.MessageBox.Show(this,"Không mở được thư mục: "+ex.Message,"Mở thư mục",WF.MessageBoxButtons.OK,WF.MessageBoxIcon.Warning);}
+    DialogResult=WF.DialogResult.OK;Close();
+   };
+   ButtonRow.Controls.Add(OpenFolderButton,0,0);
+   ButtonRow.Controls.Add(CloseButton,1,0);
+   Root.Controls.Add(ButtonRow,0,4);
+   Controls.Add(Root);
+   AcceptButton=OpenFolderButton;
+   CancelButton=CloseButton;
+  }
+  static void DefaultOpenFolder(string path){
+   if(string.IsNullOrWhiteSpace(path))return;
+   System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe","\""+path+"\""){UseShellExecute=true});
+  }
+  internal static WF.DialogResult Show(WF.IWin32Window owner,string summary,string outputFolder,Action<string> openFolder=null){
+   using(var dlg=new ExportSuccessDialog(summary,outputFolder,openFolder)){
+    return owner==null?dlg.ShowDialog():dlg.ShowDialog(owner);
+   }
+  }
+ }
 }

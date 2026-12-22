@@ -39,6 +39,27 @@ internal static class Program {
    }
    form.Close();
   }
+  string opened=null;
+  using(var dlg=new ExportSuccessDialog("SUCCESS | Layout 2/2 | DST=OK",@"D:\Output\Folder",p=>opened=p)){
+   dlg.StartPosition=WF.FormStartPosition.Manual;dlg.Location=new Point(-3000,-3000);dlg.ShowInTaskbar=false;
+   dlg.Show();WF.Application.DoEvents();
+   Inside(dlg.ButtonRow,dlg.Root,"success dialog button row");
+   Inside(dlg.OpenFolderButton,dlg.ButtonRow,"open folder button");
+   Inside(dlg.CloseButton,dlg.ButtonRow,"close button");
+   Check(!dlg.OpenFolderButton.Bounds.IntersectsWith(dlg.CloseButton.Bounds),"success buttons overlap");
+   Check(dlg.OpenFolderButton.Text=="Mở thư mục"&&dlg.CloseButton.Text=="Đóng","success button labels");
+   dlg.OpenFolderButton.PerformClick();WF.Application.DoEvents();
+   Check(opened==@"D:\Output\Folder","open folder callback invoked with exact path");
+   Check(dlg.DialogResult==WF.DialogResult.OK,"open folder returns OK");
+  }
+  string openedOnClose=null;
+  using(var dlg=new ExportSuccessDialog("SUCCESS",@"D:\Output\Folder",p=>openedOnClose=p)){
+   dlg.StartPosition=WF.FormStartPosition.Manual;dlg.Location=new Point(-3000,-3000);dlg.ShowInTaskbar=false;
+   dlg.Show();WF.Application.DoEvents();
+   dlg.CloseButton.PerformClick();WF.Application.DoEvents();
+   Check(openedOnClose==null,"close button does not open folder");
+   Check(dlg.DialogResult==WF.DialogResult.Cancel,"close button returns Cancel");
+  }
   Console.WriteLine("PASS: "+checks+" WinForms responsive layout assertions.");
  }
 }

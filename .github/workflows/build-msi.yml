@@ -1,4 +1,4 @@
-name: Build AP BIM Tools Full and CAD Export Standalone 2.7.21 RC
+name: Build AP BIM Tools Full and CAD Export Standalone 2.7.22 RC
 on:
   workflow_dispatch:
   push:
@@ -7,8 +7,8 @@ permissions:
   contents: read
   actions: read
 env:
-  AP_RELEASE_VERSION: '2.7.21'
-  AP_PREVIOUS_VERSION: '2.7.20'
+  AP_RELEASE_VERSION: '2.7.22'
+  AP_PREVIOUS_VERSION: '2.7.21'
   AP_PREVIOUS_MSI_DIR: '${{ github.workspace }}/_previous_msi'
 jobs:
   build:
@@ -38,12 +38,12 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-      - name: Download previous released 2.7.20 MSI for real install-over tests
+      - name: Download previous released 2.7.21 MSI for real install-over tests
         uses: actions/download-artifact@v7
         with:
-          name: AP-BIM-Tools-2.7.20-RC-Multihost
+          name: AP-BIM-Tools-2.7.21-RC-Multihost
           path: ${{ env.AP_PREVIOUS_MSI_DIR }}
-          run-id: 48990840869
+          run-id: 51109491773
           github-token: ${{ github.token }}
 
       - name: Test real MSI installation, upgrade, and edition switching
@@ -57,7 +57,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v6
         with:
-          name: AP-BIM-Tools-2.7.21-Installer-Test-Report
+          name: AP-BIM-Tools-2.7.22-Installer-Test-Report
           path: output/installer-tests/
           if-no-files-found: warn
           retention-days: 90
@@ -65,23 +65,23 @@ jobs:
       - name: Upload verified CAD Export Standalone installer only
         uses: actions/upload-artifact@v6
         with:
-          name: AP-CAD-Export-2.7.21-Standalone-RC
+          name: AP-CAD-Export-2.7.22-Standalone-RC
           path: |
-            output/AP-CAD-Export-2.7.21-Standalone-RC.msi
-            output/Standalone-2721-SHA256.txt
-            output/Standalone-2721-Payload.csv
+            output/AP-CAD-Export-2.7.22-Standalone-RC.msi
+            output/Standalone-2722-SHA256.txt
+            output/Standalone-2722-Payload.csv
           if-no-files-found: error
           retention-days: 90
 
       - name: Upload verified combined download
         uses: actions/upload-artifact@v6
         with:
-          name: AP-BIM-Tools-2.7.21-RC-Multihost
+          name: AP-BIM-Tools-2.7.22-RC-Multihost
           path: |
-            output/AP-CAD-Export-2.7.21-Standalone-RC.msi
-            output/AP-BIM-Tools-2.7.21-Full-RC.msi
-            output/Standalone-2721-SHA256.txt
-            output/Standalone-2721-Payload.csv
-            output/Full-2721-SHA256.txt
+            output/AP-CAD-Export-2.7.22-Standalone-RC.msi
+            output/AP-BIM-Tools-2.7.22-Full-RC.msi
+            output/Standalone-2722-SHA256.txt
+            output/Standalone-2722-Payload.csv
+            output/Full-2722-SHA256.txt
           if-no-files-found: error
           retention-days: 90

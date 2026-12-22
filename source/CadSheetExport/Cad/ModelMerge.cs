@@ -472,6 +472,7 @@ namespace CadSheetExport {
       RepairRasterMap(src,dest,st,dt,map,say);
      }
      if(paperIds.Count==0&&viewports.Count==0)throw new System.Exception("Empty projected sheet");
+     NormalizeRevitUnitDimLfac(dest,dt,say);
      dt.Commit();
     }});
     dest.SaveAs(output,version);
@@ -530,6 +531,7 @@ namespace CadSheetExport {
     using(var dt=dest.TransactionManager.StartTransaction()){
      var bt=(BlockTable)dt.GetObject(dest.BlockTableId,OpenMode.ForRead);
      src.WblockCloneObjects(objects,bt[BlockTableRecord.ModelSpace],new IdMapping(),DuplicateRecordCloning.MangleName,false);
+     NormalizeRevitUnitDimLfac(dest,dt,say);
      dt.Commit();
     }
     dest.SaveAs(output,version);

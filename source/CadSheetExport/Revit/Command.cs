@@ -225,7 +225,7 @@ namespace CadSheetExport {
     foreach(string n in conflicts){using(var lockTest=new FileStream(Path.Combine(root,n),FileMode.Open,FileAccess.ReadWrite,FileShare.None)){}}
     job.ApprovedOverwrite=conflicts;
    }
-   using(var opt=setup.SelectedIndex==0?new DWGExportOptions():DWGExportOptions.GetPredefinedOptions(doc,setup.Text)){if(opt==null)throw new Exception("Không đọc được cấu hình DWG.");opt.FileVersion=(ACADVersion)Enum.Parse(typeof(ACADVersion),version.Text);opt.MergedViews=!xref.Checked;if(job.Model)opt.TargetUnit=ExportUnit.Millimeter;running=true;stop=false;foreach(var c in lockWhileExport)c.Enabled=false;export.Enabled=false;source.Enabled=setup.Enabled=version.Enabled=mode.Enabled=xref.Enabled=dst.Enabled=folder.Enabled=rule.Enabled=combined.Enabled=setName.Enabled=list.Enabled=cadHost.Enabled=columns.Enabled=gap.Enabled=gapY.Enabled=false;cancel.Text="Dừng sau Sheet này";progress.Maximum=chosen.Count;progress.Value=0;
+   using(var opt=setup.SelectedIndex==0?new DWGExportOptions():DWGExportOptions.GetPredefinedOptions(doc,setup.Text)){if(opt==null)throw new Exception("Không đọc được cấu hình DWG.");opt.FileVersion=(ACADVersion)Enum.Parse(typeof(ACADVersion),version.Text);opt.MergedViews=!xref.Checked;if(job.Model)opt.TargetUnit=ExportUnit.Millimeter;else if(opt.TargetUnit==ExportUnit.Default)opt.TargetUnit=ResolveProjectExportUnit(doc);running=true;stop=false;foreach(var c in lockWhileExport)c.Enabled=false;export.Enabled=false;source.Enabled=setup.Enabled=version.Enabled=mode.Enabled=xref.Enabled=dst.Enabled=folder.Enabled=rule.Enabled=combined.Enabled=setName.Enabled=list.Enabled=cadHost.Enabled=columns.Enabled=gap.Enabled=gapY.Enabled=false;cancel.Text="Dừng sau Sheet này";progress.Maximum=chosen.Count;progress.Value=0;
    for(int i=0;i<chosen.Count;i++){var sh=chosen[i];job.Sheets.Add(new SheetItem{Number=sh.SheetNumber,Title=sh.Name,FileName=names[i]+".dwg",Layout=Names.Unique(Names.Layout(sh.SheetNumber),layouts),Status="NOT_EXPORTED"});}job.Write(jobPath);
    for(int i=0;i<chosen.Count;i++){var sh=chosen[i];var item=job.Sheets[i];if(stop){item.Status="CANCELLED";continue;}status.Text=$"{i+1}/{chosen.Count} - {sh.SheetNumber}";WF.Application.DoEvents();if(stop){item.Status="CANCELLED";continue;}try{string target=Directory.CreateDirectory(Path.Combine(raw,(i+1).ToString("D4"))).FullName;bool ok=doc.Export(target,"CSE_SOURCE_"+(i+1).ToString("D4")+".dwg",new List<ElementId>{sh.Id},opt);if(!ok)throw new Exception("Revit Export trả false.");var dwgs=Directory.GetFiles(target,"*.dwg");var exact=dwgs.FirstOrDefault(p=>Path.GetFileNameWithoutExtension(p).Equals("CSE_SOURCE_"+(i+1).ToString("D4"),StringComparison.OrdinalIgnoreCase));if(exact==null&&dwgs.Length==1)exact=dwgs[0];if(exact==null||new FileInfo(exact).Length==0)throw new Exception("Không xác định được DWG Sheet chính hoặc file rỗng.");item.Source=exact;item.Status="EXPORTED";}catch(Exception ex){item.Status="EXPORT_ERROR";item.Detail=ex.Message;}progress.Value=i+1;job.Write(jobPath);Names.Csv(Path.Combine(work,"export_log.csv"),job.Sheets);}}
    job.Write(jobPath);Names.Csv(Path.Combine(work,"export_log.csv"),job.Sheets);int okCount=job.Sheets.Count(s=>s.Status=="EXPORTED");if(okCount==0||stop){status.Text="Đã dừng hoặc không có DWG thành công.";WF.MessageBox.Show(status.Text+"\nDữ liệu phục hồi: "+work);return;}
@@ -246,8 +246,19 @@ namespace CadSheetExport {
      string request=Path.Combine(work,"cancel.request");
      if(!File.Exists(request))File.WriteAllText(request,"USER_CANCEL");
     }
-   });status.Text=result;if(result.StartsWith("SUCCESS |",StringComparison.Ordinal)){SaveLastExport(root,chosen);ShowEditableBoundaryNotice(work);try{Directory.Delete(work,true);}catch(Exception){status.Text+=" | Không xóa được thư mục tạm: "+work;}WF.MessageBox.Show(status.Text,"Hoàn tất xuất CAD");}else WF.MessageBox.Show(result+"\nDữ liệu phục hồi: "+work,"Xuất chưa hoàn tất");
+   });status.Text=result;if(result.StartsWith("SUCCESS |",StringComparison.Ordinal)){SaveLastExport(root,chosen);ShowEditableBoundaryNotice(work);try{Directory.Delete(work,true);}catch(Exception){status.Text+=" | Không xóa được thư mục tạm: "+work;}ExportSuccessDialog.Show(this,status.Text,root);}else WF.MessageBox.Show(result+"\nDữ liệu phục hồi: "+work,"Xuất chưa hoàn tất");
    }catch(Exception ex){WF.MessageBox.Show(ex.ToString(),"Lỗi xuất");}finally{running=false;foreach(var c in lockWhileExport)c.Enabled=true;export.Enabled=true;source.Enabled=setup.Enabled=version.Enabled=mode.Enabled=folder.Enabled=rule.Enabled=list.Enabled=cadHost.Enabled=true;ModeChanged();cancel.Enabled=true;cancel.Text="Đóng";}}
+  static ExportUnit ResolveProjectExportUnit(Document doc){
+   try{
+    var id=doc.GetUnits().GetFormatOptions(SpecTypeId.Length).GetUnitTypeId();
+    if(id==UnitTypeId.Millimeters)return ExportUnit.Millimeter;
+    if(id==UnitTypeId.Centimeters)return ExportUnit.Centimeter;
+    if(id==UnitTypeId.Meters)return ExportUnit.Meter;
+    if(id==UnitTypeId.Inches)return ExportUnit.Inch;
+    if(id==UnitTypeId.Feet||id==UnitTypeId.FeetFractionalInches)return ExportUnit.Foot;
+   }catch(Exception ex){System.Diagnostics.Trace.WriteLine("AP CAD Export unit resolve: "+ex);}
+   return ExportUnit.Default;
+  }
   static string MachineBundle(string year){return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"Autodesk","ApplicationPlugins","CADSheetExport."+year+".bundle");}
   static string FindHost(string year){
    string def=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Autodesk","AutoCAD "+year,"acad.exe");
