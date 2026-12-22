@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>true</ImplicitUsings>
+    <Company>AP</Company>
+    <Authors>AP</Authors>
+    <Product>AP-BIM Tools</Product>
+    <Version>2.1.0</Version>
+  </PropertyGroup>
+</Project>

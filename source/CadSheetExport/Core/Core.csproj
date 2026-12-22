@@ -1,0 +1,23 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework Condition="'$(TargetFramework)'==''">net48</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Version Condition="'$(Version)'==''">2.7.21</Version>
+    <Deterministic>true</Deterministic>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>CadSheetExport.HeadlessEngine</AssemblyName>
+    <DefineConstants>$(DefineConstants);CSE_CORE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\Cad\Processor.cs" Link="Processor.cs" />
+    <Compile Include="..\Cad\ModelMerge.cs" Link="ModelMerge.cs" />
+    <Compile Include="..\Cad\LinkPack.cs" Link="LinkPack.cs" />
+    <Compile Include="..\Cad\Association.cs" Link="Association.cs" />
+    <Compile Include="..\Shared\Job.cs" Link="Job.cs" />
+    <Compile Include="..\Shared\EditableModel.cs" Link="EditableModel.cs" />
+    <Compile Include="..\Shared\EditableLayouts.cs" Link="EditableLayouts.cs" />
+    <Reference Include="AcDbMgd"><HintPath>$(CadPath)/acdbmgd.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="AcCoreMgd"><HintPath>$(CadPath)/accoremgd.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="CadSso"><HintPath>$(SsoPath)</HintPath><Private>true</Private><EmbedInteropTypes>false</EmbedInteropTypes></Reference>
+  </ItemGroup>
+</Project>

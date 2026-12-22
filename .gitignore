@@ -1,0 +1,12 @@
+bin/
+obj/
+.idea/
+.vs/
+*.user
+*.suo
+artifacts/
+output/
+install/output/
+.build-work/
+_ap_source/
+_cse_msi/

@@ -1,0 +1,14 @@
+<RevitAddIns>
+  <AddIn Type="Application">
+    <Name>AP-BIM Tools</Name>
+    <Assembly>AP.BimTools/AP.BimTools.dll</Assembly>
+    <AddInId>4D662828-7F0C-47CC-A7FA-ED71B6CB3319</AddInId>
+    <FullClassName>AP.BimTools.Application</FullClassName>
+    <VendorId>APTL</VendorId>
+    <VendorDescription>AP-BIM Tools - Revit productivity suite</VendorDescription>
+  </AddIn>
+  <ManifestSettings>
+    <UseRevitContext>False</UseRevitContext>
+    <ContextName>AP.BimTools</ContextName>
+  </ManifestSettings>
+</RevitAddIns>

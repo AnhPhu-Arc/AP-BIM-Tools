@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>false</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <Company>AP</Company>
+    <Authors>AP</Authors>
+    <Product>AP-BIM Tools CAD Export</Product>
+  </PropertyGroup>
+</Project>

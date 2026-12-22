@@ -1,0 +1,38 @@
+﻿<Project Sdk="Nice3point.Revit.Sdk/6.2.3">
+  <PropertyGroup>
+    <UseWPF>true</UseWPF>
+    <PublishAddin>true</PublishAddin>
+    <DeployAddin>false</DeployAddin>
+    <LaunchRevit>false</LaunchRevit>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <AddinPublishDir>bin\publish\$(RevitVersion)</AddinPublishDir>
+    <IsRepackable>true</IsRepackable>
+    <Configurations>Debug.R23;Debug.R24;Debug.R25;Debug.R26;Debug.R27;Release.R23;Release.R24;Release.R25;Release.R26;Release.R27</Configurations>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Nice3point.Revit.Toolkit" Version="$(RevitVersion).*-*"/>
+    <PackageReference Include="Nice3point.Revit.Extensions" Version="$(RevitVersion).*-*"/>
+    <PackageReference Include="Nice3point.Revit.Api.RevitAPI" Version="$(RevitVersion).*-*"/>
+    <PackageReference Include="Nice3point.Revit.Api.RevitAPIUI" Version="$(RevitVersion).*-*"/>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.11"/>
+    <PackageReference Include="Serilog" Version="4.4.0"/>
+    <PackageReference Include="Serilog.Sinks.File" Version="7.0.0"/>
+    <PackageReference Include="Serilog.Extensions.Hosting" Version="10.0.0"/>
+    <PackageReference Include="ILRepack" Version="2.0.46"/>
+    <PackageReference Include="JetBrains.Annotations" Version="2026.2.0" PrivateAssets="all"/>
+    <PackageReference Include="Polyfill" Version="11.2.0" PrivateAssets="all"/>
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="RibbonIcon16.png"/>
+    <Resource Include="RibbonIcon32.png"/>
+    <Resource Include="Icon*.png"/>
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AP.BimTools.Core\AP.BimTools.Core.csproj" />
+    <ProjectReference Include="..\AP.BimTools.Architecture\AP.BimTools.Architecture.csproj" />
+    <ProjectReference Include="..\AP.BimTools.Structure\AP.BimTools.Structure.csproj" />
+    <ProjectReference Include="..\AP.BimTools.Mep\AP.BimTools.Mep.csproj" />
+    <ProjectReference Include="..\AP.BimTools.General\AP.BimTools.General.csproj" />
+  </ItemGroup>
+</Project>
+
