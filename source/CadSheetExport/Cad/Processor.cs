@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Linq;
 using System.Collections.Generic;
@@ -94,16 +94,22 @@ namespace CadSheetExport {
     if(j.Combine||j.Model){
      File.WriteAllText(Path.Combine(work,"phase.txt"),j.Model?"PROJECT / MERGE MODEL":"MERGE LAYOUTS");if(!j.Model)CloseNativeABSession();string merged=Path.Combine(stage,"M.dwg");
      if(j.Model){
-var sheetFrames=new Dictionary<string,Extents3d>(StringComparer.OrdinalIgnoreCase);var sheetEnvelopes=new Dictionary<string,Extents3d>(StringComparer.OrdinalIgnoreCase);var originalClips=new Dictionary<string,Point2d[]>(StringComparer.OrdinalIgnoreCase);
-      foreach(var s in success){
-       string flat=Path.Combine(stage,"F"+(success.IndexOf(s)+1).ToString("D4")+".dwg");
-       Extents3d envelope;sheetFrames.Add(flat,ReadPaperFrame(s.FinalDwg,s.Layout,Say,out envelope));sheetEnvelopes.Add(flat,envelope);
-       FlattenProjected(s.FinalDwg,s.Layout,flat,v,Say,originalClips);
+      var sheetFrames=new Dictionary<string,Extents3d>(StringComparer.OrdinalIgnoreCase);var sheetEnvelopes=new Dictionary<string,Extents3d>(StringComparer.OrdinalIgnoreCase);var originalClips=new Dictionary<string,Point2d[]>(StringComparer.OrdinalIgnoreCase);var sheetScales=new Dictionary<string,double>(StringComparer.OrdinalIgnoreCase);
+      var detectedScales=success.Select(s=>DetermineSheetTrueScale(s.FinalDwg,s.Layout,Say)).ToArray();
+      double fallbackScale=DominantTrueScale(detectedScales);
+      for(int idx=0;idx<success.Count;idx++){
+       var s=success[idx];
+       double sheetScale=detectedScales[idx]>0?detectedScales[idx]:fallbackScale;
+       string flat=Path.Combine(stage,"F"+(idx+1).ToString("D4")+".dwg");
+       Extents3d envelope;Extents3d frame=ReadPaperFrame(s.FinalDwg,s.Layout,Say,out envelope);
+       sheetFrames.Add(flat,ScaleExtents(frame,sheetScale));sheetEnvelopes.Add(flat,ScaleExtents(envelope,sheetScale));sheetScales.Add(flat,sheetScale);
+       Say("MODEL TRUE SCALE | "+s.Number+" | scale=1:"+DimNum(sheetScale));
+       FlattenProjected(s.FinalDwg,s.Layout,flat,v,Say,originalClips,sheetScale);
        s.FinalDwg=flat;
       }
       double verticalGap=j.Gap;string gapPath=Path.Combine(work,"model-gap-y.txt");
        if(File.Exists(gapPath)&&(!double.TryParse(File.ReadAllText(gapPath),System.Globalization.NumberStyles.Number,System.Globalization.CultureInfo.InvariantCulture,out verticalGap)||verticalGap<0||verticalGap>100000))throw new System.Exception("Invalid Model C vertical gap in mm");
-       MergeEditable(success,merged,v,j.Columns,j.Gap,Say,sheetFrames,sheetEnvelopes,originalClips,verticalGap);
+       MergeEditable(success,merged,v,j.Columns,j.Gap,Say,sheetFrames,sheetEnvelopes,originalClips,verticalGap,sheetScales);
      }else Merge(success,merged,v,Say);
      Say("CHECK MERGED LINKS "+merged);LinkPack.MakePortable(merged,v,Say);LinkPack.Check(merged);
      foreach(var s in success){s.FinalDwg=merged;s.Status=j.Model?"MODEL_BETA":"MERGED_BETA";}

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Linq;
 using System.Collections.Generic;
@@ -429,7 +429,45 @@ namespace CadSheetExport {
    SetExactClip(block,dt,captured);
    return captured;
   }
-  static void FlattenProjected(string input,string layoutName,string output,DwgVersion version,Action<string> say,Dictionary<string,Point2d[]> originalClips=null){
+  static double DetermineSheetTrueScale(string input,string layoutName,Action<string> say){
+   using(var src=Open(input))using(var st=src.TransactionManager.StartTransaction()){
+    var ld=(DBDictionary)st.GetObject(src.LayoutDictionaryId,OpenMode.ForRead);
+    var layout=(Layout)st.GetObject(ld.GetAt(layoutName),OpenMode.ForRead);
+    var paper=(BlockTableRecord)st.GetObject(layout.BlockTableRecordId,OpenMode.ForRead);
+    var sbt=(BlockTable)st.GetObject(src.BlockTableId,OpenMode.ForRead);
+    var model=(BlockTableRecord)st.GetObject(sbt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
+    var bounds=EntityBounds(model,st);
+    var viewports=VisibleViewportIds(layout,paper,st,bounds,say);
+    double bestArea=-1,bestScale=0;
+    foreach(var id in viewports){
+     var vp=(Viewport)st.GetObject(id,OpenMode.ForRead);
+     if(vp.ViewHeight<=0||vp.Height<=0||vp.Width<=0)continue;
+     double area=vp.Width*vp.Height;
+     double invScale=vp.ViewHeight/vp.Height;
+     if(invScale>1e-6&&invScale<1e6&&area>bestArea){bestArea=area;bestScale=invScale;}
+    }
+    return bestScale;
+   }
+  }
+  static double DominantTrueScale(IEnumerable<double> scales){
+   var buckets=new List<Tuple<double,int>>();
+   foreach(double raw in scales){
+    if(raw<=0||double.IsNaN(raw)||double.IsInfinity(raw))continue;
+    int idx=buckets.FindIndex(b=>Math.Abs(b.Item1-raw)<=Math.Max(1e-4,b.Item1*1e-4));
+    if(idx>=0)buckets[idx]=Tuple.Create(buckets[idx].Item1,buckets[idx].Item2+1);
+    else buckets.Add(Tuple.Create(raw,1));
+   }
+   if(buckets.Count==0)return 1.0;
+   return buckets.OrderByDescending(b=>b.Item2).ThenByDescending(b=>b.Item1).First().Item1;
+  }
+  static Extents3d ScaleExtents(Extents3d e,double scale){
+   if(Math.Abs(scale-1.0)<=1e-9)return e;
+   return new Extents3d(
+    new Point3d(e.MinPoint.X*scale,e.MinPoint.Y*scale,e.MinPoint.Z*scale),
+    new Point3d(e.MaxPoint.X*scale,e.MaxPoint.Y*scale,e.MaxPoint.Z*scale));
+  }
+  static void FlattenProjected(string input,string layoutName,string output,DwgVersion version,Action<string> say,Dictionary<string,Point2d[]> originalClips=null,double sheetScale=1.0){
+   if(sheetScale<=0||double.IsNaN(sheetScale)||double.IsInfinity(sheetScale))sheetScale=1.0;
    using(var src=Open(input))using(var st=src.TransactionManager.StartTransaction())using(var dest=new Database(true,true)){
     var ld=(DBDictionary)st.GetObject(src.LayoutDictionaryId,OpenMode.ForRead);
     var layout=(Layout)st.GetObject(ld.GetAt(layoutName),OpenMode.ForRead);
@@ -455,24 +493,40 @@ namespace CadSheetExport {
       if(!IsTop2D(vp)||vp.FrontClipOn||vp.BackClipOn||vp.GetFrozenLayers().Count!=0)
        throw new System.Exception("Unsupported viewport projection: "+layoutName+" | "+ViewportFlags(vp));
       if(vp.ViewHeight<=0||vp.Height<=0||vp.Width<=0)throw new System.Exception("Invalid viewport dimensions");
-      double scale=vp.Height/vp.ViewHeight;
+      double vpScale=vp.Height/vp.ViewHeight;
+      double blockScale=vpScale*sheetScale;
       var center=ViewWorldCenter(vp);
-      var pos=vp.CenterPoint-new Vector3d(center.X*scale,center.Y*scale,0);
+      var scaledCenter=new Point3d(vp.CenterPoint.X*sheetScale,vp.CenterPoint.Y*sheetScale,vp.CenterPoint.Z*sheetScale);
+      var pos=scaledCenter-new Vector3d(center.X*blockScale,center.Y*blockScale,0);
       var btr=new BlockTableRecord{Name="CSE_VP_"+Guid.NewGuid().ToString("N"),Origin=Point3d.Origin};
       ObjectId bid=bt.Add(btr);dt.AddNewlyCreatedDBObject(btr,true);
       var map=new IdMapping();src.WblockCloneObjects(modelIds,bid,map,DuplicateRecordCloning.MangleName,false);
       RepairRasterMap(src,dest,st,dt,map,say);
-      var block=new BlockReference(pos,bid){ScaleFactors=new Scale3d(scale)};
+      var block=new BlockReference(pos,bid){ScaleFactors=new Scale3d(blockScale)};
       ms.AppendEntity(block);dt.AddNewlyCreatedDBObject(block,true);
-      var captured=AddViewportClip(block,dt,st,vp,center,scale,say);if(originalClips!=null)originalClips.Add(btr.Name,captured);say("VP CLIP CAPTURE "+layoutName+" | "+btr.Name+" | points="+captured.Length);
-      say("PROJECT "+layoutName+" | "+vp.Handle+" | scale="+scale+" | paper center="+vp.CenterPoint+" | model center="+center);
+      var captured=AddViewportClip(block,dt,st,vp,center,vpScale,say);if(originalClips!=null)originalClips.Add(btr.Name,captured);say("VP CLIP CAPTURE "+layoutName+" | "+btr.Name+" | points="+captured.Length);
+      say("PROJECT "+layoutName+" | "+vp.Handle+" | vpScale="+vpScale+" | sheetScale=1:"+DimNum(sheetScale)+" | netScale="+blockScale+" | center="+scaledCenter);
      }
+     var clonedPaper=new List<ObjectId>();
      if(paperIds.Count>0){
       var map=new IdMapping();src.WblockCloneObjects(paperIds,ms.ObjectId,map,DuplicateRecordCloning.MangleName,false);
       RepairRasterMap(src,dest,st,dt,map,say);
+      var mapped=EditMap(map);
+      foreach(ObjectId pid in paperIds){
+       if(mapped.TryGetValue(pid,out ObjectId newId))clonedPaper.Add(newId);
+      }
      }
      if(paperIds.Count==0&&viewports.Count==0)throw new System.Exception("Empty projected sheet");
      NormalizeRevitUnitDimLfac(dest,dt,say);
+     if(Math.Abs(sheetScale-1.0)>1e-9&&clonedPaper.Count>0){
+      var xf=Matrix3d.Scaling(sheetScale,Point3d.Origin);
+      foreach(var pid in clonedPaper){
+       var pe=EditEntity(dt,pid,OpenMode.ForWrite);
+       if(pe==null)continue;
+       EditTransform(pe,xf,dt);
+       if(!(pe is Dimension)&&pe.LinetypeScale>0)pe.LinetypeScale*=sheetScale;
+      }
+     }
      dt.Commit();
     }});
     dest.SaveAs(output,version);

@@ -83,6 +83,7 @@ namespace CadSheetExport {
   }
   sealed class EditStats {
    public int Kept,Trimmed,Outside,Expanded,DimNormalized,DimResized;
+   public double SheetScale=1.0;
    public readonly Dictionary<string,int> NativeBoundary=new Dictionary<string,int>(StringComparer.Ordinal);
    public void Note(Entity e){string k=e.GetType().Name;int n;NativeBoundary.TryGetValue(k,out n);NativeBoundary[k]=n+1;}
    public readonly List<ObjectId> Order=new List<ObjectId>();
@@ -96,6 +97,7 @@ namespace CadSheetExport {
    public string DimArrowSignature;
    public string DimText;
    public int SheetIndex,DrawRank;
+   public double SheetScale=1.0;
   }
   static Entity EditEntity(Transaction tr,ObjectId id,OpenMode mode){
    return tr.GetObject(id,mode,false,true) as Entity;
@@ -179,14 +181,15 @@ namespace CadSheetExport {
    }
    return id;
   }
-  static void NormalizeFixedDimText(Dimension d,Transaction tr,ref double textHeight){
+  static bool NormalizeFixedDimText(Dimension d,Transaction tr,ref double textHeight){
    using(var data=d.GetDimstyleData()){
     double fixedSize;
     var id=EnsureVariableHeightTextStyle(d.Database,tr,data.Dimtxsty,out fixedSize);
-    if(fixedSize<=0||id==data.Dimtxsty)return;
+    if(fixedSize<=0||id==data.Dimtxsty)return false;
     textHeight=fixedSize;
     data.Dimtxsty=id;
     d.SetDimstyleData(data);
+    return true;
    }
   }
   static void EditTransform(Entity e,Matrix3d xf,Transaction tr){
@@ -227,8 +230,8 @@ namespace CadSheetExport {
     // allowing the final Model CANNOSCALE to enlarge it again.
     if(annotative)dim.Annotative=AnnotativeStates.False;
     double appearance=oldScale>0&&!annotative?oldScale*factor:1.0;
-    NormalizeFixedDimText(dim,tr,ref oldText);
-    dim.Dimtxt=oldText;dim.Dimasz=oldArrow;dim.Dimexe=oldExe;
+    bool hadFixed=NormalizeFixedDimText(dim,tr,ref oldText);
+    dim.Dimtxt=hadFixed?oldText*factor/appearance:oldText;dim.Dimasz=oldArrow;dim.Dimexe=oldExe;
     dim.Dimexo=oldExo;dim.Dimgap=oldGap;dim.Dimdli=oldDli;dim.Dimtsz=oldTick;dim.Dimdle=oldDle;
     dim.Dimscale=appearance;
     if(linear)dim.Dimlfac=(oldLfac<0?1:oldLfac)/factor;
@@ -364,7 +367,11 @@ namespace CadSheetExport {
   // its original geometry through LFAC; only its graphic-size variables
   // are materialized in paper units. A plausible source paper size is kept.
   const double DefaultPaperDimHeight=2.5,MinPaperDimHeight=1.0,MaxPaperDimHeight=7.0;
-  static bool PaperDimHeightOK(double h){return !double.IsNaN(h)&&!double.IsInfinity(h)&&h>=MinPaperDimHeight-1e-6&&h<=MaxPaperDimHeight+1e-6;}
+  static bool PaperDimHeightOK(double h,double sheetScale=1.0){
+   double s=sheetScale>0&&!double.IsNaN(sheetScale)&&!double.IsInfinity(sheetScale)?sheetScale:1.0;
+   double lo=MinPaperDimHeight*s,hi=MaxPaperDimHeight*s;
+   return !double.IsNaN(h)&&!double.IsInfinity(h)&&h>=lo-1e-6*s&&h<=hi+1e-6*s;
+  }
   static double DimGlyphHeight(Dimension d,Transaction tr){
    if(d.DimBlockId.IsNull)return 0;
    var def=tr.GetObject(d.DimBlockId,OpenMode.ForRead) as BlockTableRecord;
@@ -416,38 +423,56 @@ namespace CadSheetExport {
    d.Dimgap=ClampDimProportion(gap*factor,height,0.25,0.45,0.30,true,false);
   }
   const string ArchTickName="_ArchTick";
-  const double ArchTickWidthRatio=0.15;
+  const double ArchTickWidthRatio=0.24;
   const string BoldTickName=ArchTickName;
   static string DimArrowName(ObjectId id,Transaction tr){
    if(id.IsNull)return "";
    var b=tr.GetObject(id,OpenMode.ForRead) as BlockTableRecord;
    return b==null?"":b.Name;
   }
-  // Use AutoCAD's reserved built-in "_ArchTick" block name so AutoCAD natively
-  // honors DIMDLE, keeps the dim line continuous through the tick (no gap),
-  // and never flips ticks outside with a 2*DIMASZ tail on short dimensions.
+  static bool IsBoldSolidArchTick(BlockTableRecord b,Transaction tr){
+   var ids=b.Cast<ObjectId>().Where(x=>!x.IsErased).ToArray();
+   if(ids.Length!=1)return false;
+   var s=tr.GetObject(ids[0],OpenMode.ForRead) as Solid;
+   if(s==null||!string.Equals(s.Layer,"0",StringComparison.Ordinal)||s.ColorIndex!=0)return false;
+   double d=ArchTickWidthRatio/(2.0*Math.Sqrt(2.0));
+   return s.GetPointAt(0).DistanceTo(new Point3d(-0.5-d,-0.5+d,0))<1e-6&&
+          s.GetPointAt(1).DistanceTo(new Point3d(-0.5+d,-0.5-d,0))<1e-6&&
+          s.GetPointAt(2).DistanceTo(new Point3d(0.5-d,0.5+d,0))<1e-6&&
+          s.GetPointAt(3).DistanceTo(new Point3d(0.5+d,0.5-d,0))<1e-6;
+  }
+  static Solid CreateArchTickSolid(Database db){
+   double d=ArchTickWidthRatio/(2.0*Math.Sqrt(2.0));
+   // Z-order vertex pairs define a non-twisted filled quad so both AutoCAD and Revit Import CAD preserve thickness.
+   var s=new Solid(
+    new Point3d(-0.5-d,-0.5+d,0),
+    new Point3d(-0.5+d,-0.5-d,0),
+    new Point3d(0.5-d,0.5+d,0),
+    new Point3d(0.5+d,0.5-d,0));
+   s.SetDatabaseDefaults(db);s.Layer="0";s.ColorIndex=0;s.LineWeight=LineWeight.ByBlock;
+   return s;
+  }
+  // Use AutoCAD's reserved built-in "_ArchTick" block filled with an AcDbSolid polygon
+  // so AutoCAD keeps short dims inline with DIMDLE==DIMEXE, AND Revit CAD re-import retains tick thickness.
   static ObjectId EnsureArchTick(Database db,Transaction tr){
    var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
    if(bt.Has(ArchTickName)){
     var existing=(BlockTableRecord)tr.GetObject(bt[ArchTickName],OpenMode.ForRead);
-    if(existing.Cast<ObjectId>().Any(x=>!x.IsErased))return existing.ObjectId;
+    if(IsBoldSolidArchTick(existing,tr))return existing.ObjectId;
     if(!existing.IsWriteEnabled)existing.UpgradeOpen();
-    var p=new Polyline(2);
-    p.SetDatabaseDefaults(db);p.Layer="0";p.ColorIndex=0;p.LineWeight=LineWeight.ByBlock;
-    p.AddVertexAt(0,new Point2d(-0.5,-0.5),0,ArchTickWidthRatio,ArchTickWidthRatio);
-    p.AddVertexAt(1,new Point2d(0.5,0.5),0,0,0);
-    existing.AppendEntity(p);tr.AddNewlyCreatedDBObject(p,true);
+    foreach(ObjectId oid in existing.Cast<ObjectId>().ToList()){
+     if(oid.IsErased)continue;
+     var obj=tr.GetObject(oid,OpenMode.ForWrite,false,true);
+     obj.Erase();
+    }
+    var solid=CreateArchTickSolid(db);
+    existing.AppendEntity(solid);tr.AddNewlyCreatedDBObject(solid,true);
     return existing.ObjectId;
    }
    if(!bt.IsWriteEnabled)bt.UpgradeOpen();
    var def=new BlockTableRecord{Name=ArchTickName,Origin=Point3d.Origin};
    var id=bt.Add(def);tr.AddNewlyCreatedDBObject(def,true);
-   var stroke=new Polyline(2);
-   stroke.SetDatabaseDefaults(db);
-   stroke.Layer="0";stroke.ColorIndex=0;
-   stroke.LineWeight=LineWeight.ByBlock;
-   stroke.AddVertexAt(0,new Point2d(-0.5,-0.5),0,ArchTickWidthRatio,ArchTickWidthRatio);
-   stroke.AddVertexAt(1,new Point2d(0.5,0.5),0,0,0);
+   var stroke=CreateArchTickSolid(db);
    def.AppendEntity(stroke);tr.AddNewlyCreatedDBObject(stroke,true);
    return id;
   }
@@ -511,15 +536,17 @@ namespace CadSheetExport {
   // Normalize root DimStyleTableRecords in Model C directly to paper-mm values
   // (Dimscale=1, Dimlfac=1, _ArchTick, Dimexe==Dimdle, clean Dimgap, variable TextStyle)
   // so drawing new dimensions directly with any exported DimStyle matches cleanly.
-  static void NormalizePaperDimStyles(Database db,Transaction tr,Action<string> say=null){
-   var styleHeights=new Dictionary<ObjectId,double>();
-   var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
-   var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
-   foreach(ObjectId eid in ms){
-    if(eid.IsErased)continue;
-    var d=EditEntity(tr,eid,OpenMode.ForRead) as Dimension;
-    if(d==null||d.DimensionStyle.IsNull)continue;
-    if(!styleHeights.ContainsKey(d.DimensionStyle)&&PaperDimHeightOK(d.Dimtxt))styleHeights[d.DimensionStyle]=d.Dimtxt;
+  static void NormalizePaperDimStyles(Database db,Transaction tr,Dictionary<ObjectId,double> styleHeights=null,Dictionary<ObjectId,double> styleScales=null,double defaultSheetScale=1.0,Action<string> say=null){
+   if(styleHeights==null){
+    styleHeights=new Dictionary<ObjectId,double>();
+    var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+    var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
+    foreach(ObjectId eid in ms){
+     if(eid.IsErased)continue;
+     var d=EditEntity(tr,eid,OpenMode.ForRead) as Dimension;
+     if(d==null||d.DimensionStyle.IsNull)continue;
+     if(!styleHeights.ContainsKey(d.DimensionStyle)&&PaperDimHeightOK(d.Dimtxt,defaultSheetScale))styleHeights[d.DimensionStyle]=d.Dimtxt;
+    }
    }
    var dst=(DimStyleTable)tr.GetObject(db.DimStyleTableId,OpenMode.ForRead);
    int updated=0;
@@ -527,14 +554,15 @@ namespace CadSheetExport {
     if(id.IsErased)continue;
     var ds=tr.GetObject(id,OpenMode.ForRead) as DimStyleTableRecord;
     if(ds==null||ds.IsDependent)continue;
+    double sheetK=styleScales!=null&&styleScales.TryGetValue(id,out double sk)&&sk>0?sk:defaultSheetScale;
     double scale=ds.Dimscale>0&&!double.IsNaN(ds.Dimscale)&&!double.IsInfinity(ds.Dimscale)?ds.Dimscale:1.0;
-    double h;
-    if(!styleHeights.TryGetValue(id,out h)){
-     double nom=ds.Dimtxt*scale;
-     h=PaperDimHeightOK(nom)?nom:DefaultPaperDimHeight;
-    }
     double fixedSize;
     var varFontId=EnsureVariableHeightTextStyle(db,tr,ds.Dimtxsty,out fixedSize);
+    double h;
+    if(!styleHeights.TryGetValue(id,out h)){
+     double nom=fixedSize>0?fixedSize:ds.Dimtxt*scale;
+     h=PaperDimHeightOK(nom,sheetK)?nom:DefaultPaperDimHeight*sheetK;
+    }
     bool nativeTick=ds.Dimtsz>0;
     bool firstTick=nativeTick||IsTickArrow(ds.Dimsah?ds.Dimblk1:ds.Dimblk,tr);
     bool secondTick=nativeTick||IsTickArrow(ds.Dimsah?ds.Dimblk2:ds.Dimblk,tr);
@@ -566,8 +594,8 @@ namespace CadSheetExport {
     }
     ds.Dimexo=ClampDimProportion(ds.Dimexo*scale,h,0.20,0.60,0.40,false,true);
     ds.Dimgap=ClampDimProportion(ds.Dimgap*scale,h,0.25,0.45,0.30,true,false);
-    ds.Dimdli=PaperLength(ds.Dimdli,scale,7.5,30);
-    ds.Dimcen=PaperLength(ds.Dimcen,scale,0,15);
+    ds.Dimdli=PaperLength(ds.Dimdli,scale,7.5*sheetK,30*sheetK);
+    ds.Dimcen=PaperLength(ds.Dimcen,scale,0,15*sheetK);
     ds.Dimfxlen=ClampDimProportion(ds.Dimfxlen*scale,h,0.8,4.0,1.5,false,true);
     updated++;
    }
@@ -576,6 +604,8 @@ namespace CadSheetExport {
   static void NormalizePaperDimension(Dimension d,Transaction tr,EditStats stats){
    // Capture the measurement and the complete original override text before
    // modifying style data. Never use a new numeric override to fake a value.
+   double sheetScale=stats.SheetScale>0?stats.SheetScale:1.0;
+   double defaultHeight=DefaultPaperDimHeight*sheetScale,maxHeight=MaxPaperDimHeight*sheetScale;
    double lfac=d.Dimlfac;
    double? raw=RawDimLength(d);
    string original=d.DimensionText??"";
@@ -583,13 +613,13 @@ namespace CadSheetExport {
    double overall=d.Dimscale;
    if(annotative||overall<=0||double.IsNaN(overall)||double.IsInfinity(overall))overall=1;
    double ht=d.Dimtxt,asz=d.Dimasz,exe=d.Dimexe,exo=d.Dimexo,gap=d.Dimgap,dli=d.Dimdli,cen=d.Dimcen,tick=d.Dimtsz,dle=d.Dimdle,fxl=d.Dimfxlen;
-   NormalizeFixedDimText(d,tr,ref ht);
-   double nominal=ht*overall;
+   bool hadFixed=NormalizeFixedDimText(d,tr,ref ht);
+   double nominal=hadFixed?ht:ht*overall;
    // A source dim that was already projected correctly needs no arbitrary
    // resizing. When nominal size is invalid, retain semantic content and
-   // use a conventional 2.5 mm engineering annotation height.
-   bool resize=!PaperDimHeightOK(nominal);
-   double wanted=resize?DefaultPaperDimHeight:nominal;
+   // use a conventional 2.5 mm engineering annotation height at sheet scale.
+   bool resize=!PaperDimHeightOK(nominal,sheetScale);
+   double wanted=resize?defaultHeight:nominal;
    double graphicFactor=overall;
    if(resize&&nominal>1e-12&&!double.IsInfinity(nominal)&&!double.IsNaN(nominal))graphicFactor*=wanted/nominal;
    d.Annotative=AnnotativeStates.False;
@@ -598,25 +628,25 @@ namespace CadSheetExport {
    ApplyBoldTick(d,tr,wanted);
    NormalizePaperDimAccessories(d,tr,tick,asz,gap,graphicFactor,wanted);
    NormalizeWitnessLines(d,tr,exe,exo,dle,graphicFactor,wanted);
-   d.Dimdli=PaperLength(dli,graphicFactor,7.5,30);
-   d.Dimcen=PaperLength(cen,graphicFactor,0,15);
+   d.Dimdli=PaperLength(dli,graphicFactor,7.5*sheetScale,30*sheetScale);
+   d.Dimcen=PaperLength(cen,graphicFactor,0,15*sheetScale);
    if(d.DimfxlenOn)d.Dimfxlen=ClampDimProportion(fxl*graphicFactor,wanted,0.8,4.0,1.5,false,true);
    d.Dimlfac=lfac;
    if((d.DimensionText??"")!=original)d.DimensionText=original;
    if(resize)d.ResetTextDefinedSize();
    d.RecomputeDimensionBlock(true);
    double glyph=DimGlyphHeight(d,tr);
-   if(glyph>MaxPaperDimHeight+1e-6){
+   if(glyph>maxHeight+1e-4*sheetScale){
     // Remove only inline height formatting that can override the corrected
     // DIMTXT. All literal text, measurement tokens and other formatting stay.
     string corrected=System.Text.RegularExpressions.Regex.Replace(original,@"(?<!\\)\\H[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[xX]?;","");
     if(corrected!=original)d.DimensionText=corrected;
     d.ResetTextDefinedSize();
-    d.Dimtxt=DefaultPaperDimHeight;
-    ApplyBoldTick(d,tr,DefaultPaperDimHeight);
-    NormalizePaperDimAccessories(d,tr,tick,asz,gap,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
-    NormalizeWitnessLines(d,tr,exe,exo,dle,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
-    if(d.DimfxlenOn)d.Dimfxlen=ClampDimProportion(fxl*graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight,0.8,4.0,1.5,false,true);
+    d.Dimtxt=defaultHeight;
+    ApplyBoldTick(d,tr,defaultHeight);
+    NormalizePaperDimAccessories(d,tr,tick,asz,gap,graphicFactor*defaultHeight/wanted,defaultHeight);
+    NormalizeWitnessLines(d,tr,exe,exo,dle,graphicFactor*defaultHeight/wanted,defaultHeight);
+    if(d.DimfxlenOn)d.Dimfxlen=ClampDimProportion(fxl*graphicFactor*defaultHeight/wanted,defaultHeight,0.8,4.0,1.5,false,true);
     d.Dimscale=1;d.Dimlfac=lfac;
     d.RecomputeDimensionBlock(true);
     glyph=DimGlyphHeight(d,tr);
@@ -625,15 +655,16 @@ namespace CadSheetExport {
    double? after=RawDimLength(d);
    if(!DimNear(lfac,d.Dimlfac)||raw.HasValue&&(!after.HasValue||!DimNear(raw.Value,after.Value)))
     throw new System.Exception("Paper DIM changed definition or LFAC | "+d.Handle);
-   if(!PaperDimHeightOK(d.Dimtxt*d.Dimscale)||glyph>MaxPaperDimHeight+1e-6)
+   if(!PaperDimHeightOK(d.Dimtxt*d.Dimscale,sheetScale)||glyph>maxHeight+1e-4*sheetScale)
     throw new System.Exception("Paper DIM height not normalized | "+d.Handle+" | nominal="+DimNum(nominal)+" | glyph="+DimNum(glyph));
    stats.DimNormalized++;if(resize)stats.DimResized++;
   }
-  static void VerifyPaperDimension(Dimension d,Transaction tr){
-   if(d.Annotative==AnnotativeStates.True||!DimNear(d.Dimscale,1)||!PaperDimHeightOK(d.Dimtxt*d.Dimscale))
+  static void VerifyPaperDimension(Dimension d,Transaction tr,double sheetScale=1.0){
+   double maxHeight=MaxPaperDimHeight*sheetScale;
+   if(d.Annotative==AnnotativeStates.True||!DimNear(d.Dimscale,1)||!PaperDimHeightOK(d.Dimtxt*d.Dimscale,sheetScale))
     throw new System.Exception("Persisted paper DIM scale invalid | "+d.Handle);
    double glyph=DimGlyphHeight(d,tr);
-   if(glyph>MaxPaperDimHeight+1e-6)throw new System.Exception("Persisted paper DIM glyph oversized | "+d.Handle+" | height="+DimNum(glyph));
+   if(glyph>maxHeight+1e-4*sheetScale)throw new System.Exception("Persisted paper DIM glyph oversized | "+d.Handle+" | height="+DimNum(glyph));
   }
   static void EditPhysicalEntity(Database db,Transaction tr,BlockTableRecord model,ObjectId id,EditBoundary boundary,EditStats stats,int depth){
    if(depth>32)throw new System.Exception("Editable block nesting limit");
@@ -774,7 +805,7 @@ namespace CadSheetExport {
      CheckWithinEnvelope(e,rec.Bounds);
      var d=e as Dimension;
      if(d!=null){
-      VerifyPaperDimension(d,tr);
+      VerifyPaperDimension(d,tr,rec.SheetScale);
       var raw=RawDimLength(d);
       if((rec.DimRaw.HasValue&&(!raw.HasValue||!DimNear(raw.Value,rec.DimRaw.Value)))||!DimNear(d.Dimlfac,rec.DimFactor)||!DimNear(d.Dimscale,rec.DimAppearance)||!DimNear(d.Dimtsz,rec.DimTick)||!DimNear(d.Dimasz,rec.DimArrow)||!DimNear(d.Dimgap,rec.DimGap)||!DimNear(d.Dimexe,rec.DimExt)||!DimNear(d.Dimexo,rec.DimOffset)||!DimNear(d.Dimdle,rec.DimLineExt)||ArrowSignature(d,tr)!=rec.DimArrowSignature||(d.DimensionText??"")!=rec.DimText)
        throw new System.Exception("Reopened Dimension definition/scale changed | "+DimDiagnostics(d,1,rec.DimRaw,raw,rec.DimFactor));
@@ -846,20 +877,25 @@ namespace CadSheetExport {
    }
    public Point3d Insert(int i){return new Point3d(X[i]-Frames[i].MinPoint.X,Y[i]-Frames[i].MaxPoint.Y,0);}
   }
-  static void MergeEditable(List<SheetItem> sheets,string path,DwgVersion version,int columns,double gap,Action<string> say,Dictionary<string,Extents3d> frames,Dictionary<string,Extents3d> envelopes,Dictionary<string,Point2d[]> clips,double? gapY=null){
+  static void MergeEditable(List<SheetItem> sheets,string path,DwgVersion version,int columns,double gap,Action<string> say,Dictionary<string,Extents3d> frames,Dictionary<string,Extents3d> envelopes,Dictionary<string,Point2d[]> clips,double? gapY=null,Dictionary<string,double> sheetScales=null){
    if(sheets.Count==0||frames==null||envelopes==null||clips==null)throw new System.Exception("Editable Model inputs missing");
    var total=System.Diagnostics.Stopwatch.StartNew();
    CheckGridMath();
    var measured=sheets.Select(s=>envelopes[s.FinalDwg]).ToArray();
    var sheetObjects=new List<List<ObjectId>>();
+   var sheetScaleList=sheets.Select(s=>sheetScales!=null&&sheetScales.TryGetValue(s.FinalDwg,out double k)&&k>0?k:1.0).ToArray();
+   double gridScale=DominantTrueScale(sheetScaleList);
    var frameList=sheets.Select(s=>frames[s.FinalDwg]).ToArray();
    var used=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
    var expected=new Dictionary<string,EditRecord>(StringComparer.OrdinalIgnoreCase);
+   var styleHeights=new Dictionary<ObjectId,double>();
+   var styleHeightPriority=new Dictionary<ObjectId,bool>();
+   var styleScales=new Dictionary<ObjectId,double>();
    using(var target=new Database(true,true)){
     for(int i=0;i<sheets.Count;i++){
-     var sheet=sheets[i];var stats=new EditStats{Sheet=sheet.Number};
+     var sheet=sheets[i];var stats=new EditStats{Sheet=sheet.Number,SheetScale=sheetScaleList[i]};
      var sheetClock=System.Diagnostics.Stopwatch.StartNew();
-     say("EDITABLE PROCESS "+(i+1)+"/"+sheets.Count+" | "+sheet.Number);
+     say("EDITABLE PROCESS "+(i+1)+"/"+sheets.Count+" | "+sheet.Number+" | scale=1:"+DimNum(sheetScaleList[i]));
      try{
       using(var src=Open(sheet.FinalDwg))using(var st=src.TransactionManager.StartTransaction()){
        var sbt=(BlockTable)st.GetObject(src.BlockTableId,OpenMode.ForRead);
@@ -868,7 +904,7 @@ namespace CadSheetExport {
        if(ids.Count==0)throw new System.Exception("Empty projected sheet");
        if(src.Insunits!=UnitsValue.Millimeters&&src.Insunits!=UnitsValue.Undefined)throw new System.Exception("Model C requires millimetre DWG units | "+src.Insunits);
        if(i==0)target.Insunits=UnitsValue.Millimeters;
-       // First process in original paper coordinates; place only after all final extents are known.
+       // First process in sheet coordinates; place only after all final extents are known.
        InDb(target,()=>{using(var dt=target.TransactionManager.StartTransaction()){
         var bt=(BlockTable)dt.GetObject(target.BlockTableId,OpenMode.ForRead);
         var ms=(BlockTableRecord)dt.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
@@ -896,6 +932,15 @@ namespace CadSheetExport {
         // Defer global draw order until all sheet entity IDs are collected.
         foreach(ObjectId id in stats.Order){
          var e=EditEntity(dt,id,OpenMode.ForRead);measured[i].AddExtents(EditBounds(e));
+         var dim=e as Dimension;
+         if(dim!=null&&!dim.DimensionStyle.IsNull&&PaperDimHeightOK(dim.Dimtxt,sheetScaleList[i])){
+          styleScales[dim.DimensionStyle]=sheetScaleList[i];
+          bool isUnit=DimNear(dim.Dimlfac,1.0);
+          if(!styleHeights.ContainsKey(dim.DimensionStyle)||(isUnit&&!styleHeightPriority[dim.DimensionStyle])){
+           styleHeights[dim.DimensionStyle]=dim.Dimtxt;
+           styleHeightPriority[dim.DimensionStyle]=isUnit;
+          }
+         }
         }
         dt.Commit();
        }});
@@ -907,15 +952,17 @@ namespace CadSheetExport {
      }catch(System.Exception ex){throw new System.Exception("EDITABLE MODEL | "+sheet.Number+" | "+ex.Message,ex);}
     }
     if(used.Count!=clips.Count)throw new System.Exception("Editable viewport count mismatch "+used.Count+" / "+clips.Count);
-    // Standardize root DimStyleTableRecords directly to paper-mm values so
-    // drawing new dimensions with any exported DimStyle works cleanly.
-    InDb(target,()=>{using(var stTr=target.TransactionManager.StartTransaction()){NormalizePaperDimStyles(target,stTr,say);stTr.Commit();}});
+    // Standardize root DimStyleTableRecords directly at each sheet's true scale
+    // (Dimscale=1, Dimlfac=1, _ArchTick Solid block, Dimexe==Dimdle, clean Dimgap)
+    // so drawing new dimensions directly with any exported DimStyle matches 1:1.
+    InDb(target,()=>{using(var stTr=target.TransactionManager.StartTransaction()){NormalizePaperDimStyles(target,stTr,styleHeights,styleScales,gridScale,say);stTr.Commit();}});
     // FrameGrid uses the measured extents of the actual editable entities,
     // including whole annotations crossing a viewport. No XCLIP wrapper.
     say("PERF editable geometry ms="+total.ElapsedMilliseconds);
     var placementClock=System.Diagnostics.Stopwatch.StartNew();
-    var grid=new UniformEditGrid(frameList,columns,gap,measured,gapY);
-    say("EDITABLE GRID GAP | requested X="+gap+" Y="+(gapY??gap)+" mm | actual X="+grid.GapX+" Y="+grid.GapY+" mm");
+    double scaledGap=gap*gridScale,scaledGapY=(gapY??gap)*gridScale;
+    var grid=new UniformEditGrid(frameList,columns,scaledGap,measured,scaledGapY);
+    say("EDITABLE GRID GAP | scale=1:"+DimNum(gridScale)+" | requested paper X="+gap+" Y="+(gapY??gap)+" mm | actual X="+grid.GapX+" Y="+grid.GapY+" mm");
     if(grid.Adjusted)say("EDITABLE GRID ADJUSTED | X="+grid.GapX+" mm; Y="+grid.GapY+" mm");
     for(int i=0;i<sheets.Count;i++){
      var shift=Matrix3d.Displacement(grid.Insert(i)-Point3d.Origin);
@@ -927,7 +974,7 @@ namespace CadSheetExport {
        if(e==null)throw new System.Exception("Missing editable entity during placement");
        EditTransform(e,shift,dt);CheckWithinEnvelope(e,envelope);
        string handle=e.Handle.ToString();
-       var record=new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope,SheetIndex=i,DrawRank=drawRank++};
+       var record=new EditRecord{Handle=handle,Kind=e.GetType().Name,Bounds=envelope,SheetIndex=i,DrawRank=drawRank++,SheetScale=sheetScaleList[i]};
        var d=e as Dimension;if(d!=null){record.DimRaw=RawDimLength(d);record.DimFactor=d.Dimlfac;record.DimAppearance=d.Dimscale;record.DimTick=d.Dimtsz;record.DimArrow=d.Dimasz;record.DimGap=d.Dimgap;record.DimExt=d.Dimexe;record.DimOffset=d.Dimexo;record.DimLineExt=d.Dimdle;record.DimArrowSignature=ArrowSignature(d,dt);record.DimText=d.DimensionText??"";}
        expected.Add(handle,record);
       }
@@ -1137,15 +1184,51 @@ namespace CadSheetExport {
      NormalizeRevitUnitDimLfac(cdb,ctr,say);
      EditTransform(cd,Matrix3d.Scaling(0.01,Point3d.Origin),ctr);
      NormalizePaperDimension(cd,ctr,new EditStats());
-     NormalizePaperDimStyles(cdb,ctr,say);
+     NormalizePaperDimStyles(cdb,ctr,null,null,1.0,say);
      var cdsCheck=(DimStyleTableRecord)ctr.GetObject(cdsid,OpenMode.ForRead);
      var cfontCheck=(TextStyleTableRecord)ctr.GetObject(cdsCheck.Dimtxsty,OpenMode.ForRead);
+     var archBtr=(BlockTableRecord)ctr.GetObject(cdsCheck.Dimblk,OpenMode.ForRead);
      if(!DimNear(cdsCheck.Dimlfac,1)||!DimNear(cdsCheck.Dimscale,1)||!DimNear(cdsCheck.Dimtxt,2.5)||
         !DimNear(cdsCheck.Dimexe,cdsCheck.Dimdle)||!DimNear(cdsCheck.Dimgap,0.75)||!DimNear(cdsCheck.Dimasz,1.25)||
-        cfontCheck.TextSize!=0||DimArrowName(cdsCheck.Dimblk,ctr)!=ArchTickName||
+        cfontCheck.TextSize!=0||DimArrowName(cdsCheck.Dimblk,ctr)!=ArchTickName||!IsBoldSolidArchTick(archBtr,ctr)||
         !DimNear(RawDimLength(cd).Value,60.5)||!DimNear(cd.Dimlfac,100)||!DimNear(RawDimLength(cd).Value*cd.Dimlfac,6050))
       throw new System.Exception("Model C Revit DIMLFAC/DimStyle projection fixture failed | styleScale="+DimNum(cdsCheck.Dimscale)+" | styleLfac="+DimNum(cdsCheck.Dimlfac)+" | raw="+DimNum(RawDimLength(cd).Value)+" | lfac="+DimNum(cd.Dimlfac));
      ctr.Abort();
+    }});
+   }
+   // True-scale 1:75 Model C regression fixture (KC-01.11 pattern: TextSize=150, Dimscale=304.8,
+   // beam=300mm, VP 1:75 scaled to sheet true scale 75 -> net 1:1): new dim must read 300 with bold Solid _ArchTick.
+   using(var tdb=new Database(true,true)){
+    tdb.Insunits=UnitsValue.Millimeters;
+    InDb(tdb,()=>{using(var ttr=tdb.TransactionManager.StartTransaction()){
+     var ttt=(TextStyleTable)ttr.GetObject(tdb.TextStyleTableId,OpenMode.ForWrite);
+     var tfont=new TextStyleTableRecord{Name="AP_C_TRUE_150",FileName="txt.shx",TextSize=150};
+     var tfontId=ttt.Add(tfont);ttr.AddNewlyCreatedDBObject(tfont,true);
+     var tdst=(DimStyleTable)ttr.GetObject(tdb.DimStyleTableId,OpenMode.ForWrite);
+     var tds=new DimStyleTableRecord{Name="AP_C_TRUE_3048",Dimlfac=304.8,Dimtxt=159.87,Dimscale=304.8,Dimtsz=0.3937,Dimasz=0.1969,Dimexe=0.1969,Dimdle=0.1969,Dimgap=0.0,Dimtxsty=tfontId};
+     var tdsId=tdst.Add(tds);ttr.AddNewlyCreatedDBObject(tds,true);
+     var tbt=(BlockTable)ttr.GetObject(tdb.BlockTableId,OpenMode.ForRead);
+     var tms=(BlockTableRecord)ttr.GetObject(tbt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+     var td=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(300,0,0),new Point3d(150,400,0),"",tdsId);
+     tms.AppendEntity(td);ttr.AddNewlyCreatedDBObject(td,true);
+     td.Annotative=AnnotativeStates.False;td.RecomputeDimensionBlock(true);
+     NormalizeRevitUnitDimLfac(tdb,ttr,say);
+     var tStats=new EditStats{SheetScale=75.0};
+     NormalizePaperDimension(td,ttr,tStats);
+     VerifyPaperDimension(td,ttr,75.0);
+     var shMap=new Dictionary<ObjectId,double>{{tdsId,td.Dimtxt}};
+     var skMap=new Dictionary<ObjectId,double>{{tdsId,75.0}};
+     NormalizePaperDimStyles(tdb,ttr,shMap,skMap,75.0,say);
+     var tdsCheck=(DimStyleTableRecord)ttr.GetObject(tdsId,OpenMode.ForRead);
+     var archTrue=(BlockTableRecord)ttr.GetObject(tdsCheck.Dimblk,OpenMode.ForRead);
+     var tdNew=new RotatedDimension(0,new Point3d(0,-500,0),new Point3d(300,-500,0),new Point3d(150,-900,0),"",tdsId);
+     tms.AppendEntity(tdNew);ttr.AddNewlyCreatedDBObject(tdNew,true);
+     tdNew.RecomputeDimensionBlock(true);
+     if(!DimNear(td.Dimlfac,1)||!DimNear(td.Dimtxt,150)||!DimNear(tdsCheck.Dimscale,1)||!DimNear(tdsCheck.Dimlfac,1)||
+        !DimNear(tdsCheck.Dimtxt,150)||!DimNear(tdsCheck.Dimexe,tdsCheck.Dimdle)||!IsBoldSolidArchTick(archTrue,ttr)||
+        !DimNear(RawDimLength(tdNew).Value,300)||!DimNear(tdNew.Measurement,300))
+      throw new System.Exception("True-scale 1:75 Model C fixture failed | tdLfac="+DimNum(td.Dimlfac)+" | tdTxt="+DimNum(td.Dimtxt)+" | newMeas="+DimNum(tdNew.Measurement));
+     ttr.Abort();
     }});
    }
    say("PASS: physical line trim, native crossing MText, uniform grid and dimension appearance/value fixtures");
