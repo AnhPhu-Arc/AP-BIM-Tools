@@ -39,8 +39,8 @@ namespace CadSheetExport {
       before.Text!=after.Text||before.Style!=after.Style||before.TextStyle!=after.TextStyle||before.Annotative!=after.Annotative)
     throw new System.Exception("AB source DIM style/measurement changed | "+d.Handle+" | DIMSCALE="+DimNum(before.Values[0])+" -> "+DimNum(after.Values[0])+" | DIMTXT="+DimNum(before.Values[1])+" -> "+DimNum(after.Values[1]));
    if(tickChanged){
-    if(!DimNear(after.Tick,0)||!DimNear(after.Arrow,before.Tick>0?before.Tick:before.Arrow)||
-       !ArrowSignature(d,tr).Contains(BoldTickName))
+    if(!DimNear(after.Tick,0)||!DimNear(after.Arrow,before.Arrow)||
+       !ArrowSignature(d,tr).Contains(ArchTickName))
      throw new System.Exception("AB bold tick size/style changed | "+d.Handle);
    }else if(!DimNear(before.Tick,after.Tick)||!DimNear(before.Arrow,after.Arrow))
     throw new System.Exception("AB original arrow size changed | "+d.Handle);
@@ -58,46 +58,13 @@ namespace CadSheetExport {
   }
   // DIMGAP is a pre-DIMSCALE variable, not a distance in model units.
   // Revit exports can use fixed-height TextStyle=250 with DIMSCALE=304.8.
-  // 0.25*250 written directly to DIMGAP causes 19050 model-unit clearance.
+  // Clamp cleanly into [0.25, 0.45] * modelHeight (default 0.30 * modelHeight).
   static double NativeABGap(double original,double scale,double modelGlyph,double fixedHeight,double nominal,bool annotative){
    if(annotative||scale<=0||double.IsNaN(scale)||double.IsInfinity(scale))return original;
    double modelHeight=fixedHeight>0?fixedHeight:(modelGlyph>0?modelGlyph:nominal*scale);
    if(modelHeight<=0||double.IsNaN(modelHeight)||double.IsInfinity(modelHeight))return original;
-   double minimum=0.25*modelHeight/scale;
-   if(double.IsNaN(minimum)||double.IsInfinity(minimum))return original;
-   // Preserve original larger legitimate gaps and negative text box flag.
-   return (original<0?-1:1)*Math.Max(Math.Abs(original),minimum);
-  }
-  // A/B only: custom arrow blocks do not necessarily honor DIMDLE.
-  // Embed a thin, symmetric line through the bold tick. This guarantees
-  // the requested visible overhang on either orientation, without adding
-  // loose geometry to model space or editing the Model C tick definition.
-  static ObjectId NativeABExtendedTick(Database db,Transaction tr,double ratio){
-   ratio=Math.Round(ratio,6);
-   string name=BoldTickName+"_AB_EXT_"+ratio.ToString("0.000000",System.Globalization.CultureInfo.InvariantCulture).Replace(".","_");
-   var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
-   if(bt.Has(name)){
-    var existing=(BlockTableRecord)tr.GetObject(bt[name],OpenMode.ForRead);
-    var entities=existing.Cast<ObjectId>().Select(id=>tr.GetObject(id,OpenMode.ForRead)).ToList();
-    var strokes=entities.OfType<Line>().ToList();var ticks=entities.OfType<Polyline>().ToList();
-    if(entities.Count!=2||strokes.Count!=1||ticks.Count!=1||
-       strokes[0].StartPoint.DistanceTo(new Point3d(-ratio,0,0))>1e-7||
-       strokes[0].EndPoint.DistanceTo(new Point3d(ratio,0,0))>1e-7||
-       ticks[0].NumberOfVertices!=2||!DimNear(ticks[0].GetStartWidthAt(0),BoldTickWidthRatio))
-     throw new System.Exception("AB extended tick definition conflict | "+name);
-    return existing.ObjectId;
-   }
-   if(!bt.IsWriteEnabled)bt.UpgradeOpen();
-   var def=new BlockTableRecord{Name=name,Origin=Point3d.Origin};
-   var bid=bt.Add(def);tr.AddNewlyCreatedDBObject(def,true);
-   var extension=new Line(new Point3d(-ratio,0,0),new Point3d(ratio,0,0));
-   extension.SetDatabaseDefaults(db);extension.Layer="0";extension.ColorIndex=0;extension.LineWeight=LineWeight.ByBlock;
-   def.AppendEntity(extension);tr.AddNewlyCreatedDBObject(extension,true);
-   const double q=0.3535533905932738;
-   var stroke=new Polyline(2);stroke.SetDatabaseDefaults(db);stroke.Layer="0";stroke.ColorIndex=0;stroke.LineWeight=LineWeight.LineWeight000;
-   stroke.AddVertexAt(0,new Point2d(-q,-q),0,BoldTickWidthRatio,BoldTickWidthRatio);
-   stroke.AddVertexAt(1,new Point2d(q,q),0,0,0);def.AppendEntity(stroke);tr.AddNewlyCreatedDBObject(stroke,true);
-   return bid;
+   double clamped=ClampDimProportion(original*scale,modelHeight,0.25,0.45,0.30,true,false);
+   return clamped/scale;
   }
   static bool NativeABBothTicks(Dimension d,Transaction tr){
    using(var data=d.GetDimstyleData()){
@@ -174,30 +141,120 @@ namespace CadSheetExport {
    if((fixedStyles.Count>0||fixedEntities>0||recomputed>0)&&say!=null)
     say("DIMLFAC NORMALIZED | styles="+fixedStyles.Count+" | entities="+fixedEntities+" | recomputed="+recomputed);
   }
+  // Standardize root DimStyleTableRecords directly in Modes A/B so drawing new
+  // dimensions in AutoCAD with any exported DimStyle matches exported dims 1:1
+  // (Dimscale=1, Dimlfac=1 on metric DBs, native _ArchTick, Dimexe==Dimdle, clean Dimgap).
+  static void NormalizeNativeABDimStyles(Database db,Transaction tr,Action<string> say=null){
+   NormalizeRevitUnitDimLfac(db,tr,say);
+   var scaledStyles=new Dictionary<ObjectId,double>();
+   var dst=(DimStyleTable)tr.GetObject(db.DimStyleTableId,OpenMode.ForRead);
+   int updated=0;
+   foreach(ObjectId id in dst){
+    if(id.IsErased)continue;
+    var ds=tr.GetObject(id,OpenMode.ForRead) as DimStyleTableRecord;
+    if(ds==null||ds.IsDependent||ds.Annotative==AnnotativeStates.True)continue;
+    double k=ds.Dimscale>0&&!double.IsNaN(ds.Dimscale)&&!double.IsInfinity(ds.Dimscale)?ds.Dimscale:1.0;
+    var font=ds.Dimtxsty.IsNull?null:tr.GetObject(ds.Dimtxsty,OpenMode.ForRead) as TextStyleTableRecord;
+    double fixedFont=font==null?0:font.TextSize;
+    double modelTxt=fixedFont>0?fixedFont:ds.Dimtxt*k;
+    if(modelTxt<=0||double.IsNaN(modelTxt)||double.IsInfinity(modelTxt))continue;
+    bool nativeTick=ds.Dimtsz>0;
+    bool firstTick=nativeTick||IsTickArrow(ds.Dimsah?ds.Dimblk1:ds.Dimblk,tr);
+    bool secondTick=nativeTick||IsTickArrow(ds.Dimsah?ds.Dimblk2:ds.Dimblk,tr);
+    bool hasTick=firstTick||secondTick;
+    if(!ds.IsWriteEnabled)ds.UpgradeOpen();
+    ds.Dimscale=1.0;
+    ds.Dimtxt=modelTxt;
+    ds.Dimdli*=k;ds.Dimcen*=k;ds.Dimfxlen*=k;
+    ds.Dimexo=ClampDimProportion(ds.Dimexo*k,modelTxt,0.0,1.0,0.40,false,true);
+    ds.Dimgap=ClampDimProportion(ds.Dimgap*k,modelTxt,0.25,0.45,0.30,true,false);
+    if(hasTick){
+     var arch=EnsureArchTick(db,tr);
+     double tickRaw=(nativeTick?ds.Dimtsz:ds.Dimasz)*k;
+     ds.Dimtsz=0;
+     ds.Dimasz=ClampDimProportion(tickRaw,modelTxt,0.35,0.60,0.50,false,false);
+     if(firstTick&&secondTick){ds.Dimsah=false;ds.Dimblk=arch;}
+     else{
+      var b1=ds.Dimsah?ds.Dimblk1:ds.Dimblk;
+      var b2=ds.Dimsah?ds.Dimblk2:ds.Dimblk;
+      ds.Dimsah=true;ds.Dimblk1=firstTick?arch:b1;ds.Dimblk2=secondTick?arch:b2;
+     }
+     double ext=ClampDimProportion(ds.Dimexe*k,modelTxt,0.35,0.60,0.45,false,false);
+     ds.Dimexe=ext;ds.Dimdle=ext;
+    }else{
+     ds.Dimasz*=k;ds.Dimexe*=k;ds.Dimdle*=k;
+    }
+    scaledStyles[id]=k;
+    updated++;
+    if(say!=null)say("AB DIMSTYLE NORMALIZED | "+ds.Name+" | scale="+DimNum(k)+"->1 | txt="+DimNum(modelTxt)+" | asz="+DimNum(ds.Dimasz)+" | ext="+DimNum(ds.Dimexe)+" | gap="+DimNum(ds.Dimgap));
+   }
+   if(scaledStyles.Count==0)return;
+   var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+   var blocks=new List<BlockTableRecord>();
+   var visited=new HashSet<ObjectId>();
+   void AddBlock(ObjectId bid){
+    if(bid.IsNull||bid.IsErased||!visited.Add(bid))return;
+    var btr=tr.GetObject(bid,OpenMode.ForRead) as BlockTableRecord;
+    if(btr==null||btr.IsFromExternalReference||btr.IsFromOverlayReference)return;
+    blocks.Add(btr);
+   }
+   AddBlock(bt[BlockTableRecord.ModelSpace]);
+   var ld=(DBDictionary)tr.GetObject(db.LayoutDictionaryId,OpenMode.ForRead);
+   foreach(DBDictionaryEntry entry in ld){
+    var layout=tr.GetObject(entry.Value,OpenMode.ForRead) as Layout;
+    if(layout!=null)AddBlock(layout.BlockTableRecordId);
+   }
+   foreach(ObjectId bid in bt){
+    var btr=tr.GetObject(bid,OpenMode.ForRead) as BlockTableRecord;
+    if(btr==null||btr.IsFromExternalReference||btr.IsFromOverlayReference||btr.IsAnonymous)continue;
+    AddBlock(bid);
+   }
+   foreach(var btr in blocks){
+    foreach(ObjectId eid in btr){
+     if(eid.IsErased)continue;
+     var d=EditEntity(tr,eid,OpenMode.ForRead) as Dimension;
+     if(d==null)continue;
+     double oldStyleScale;
+     if(!scaledStyles.TryGetValue(d.DimensionStyle,out oldStyleScale))continue;
+     if(!d.IsWriteEnabled)d.UpgradeOpen();
+     bool defaultText=d.UsingDefaultTextPosition;Point3d textPos=d.TextPosition;
+     if(oldStyleScale>1.0+1e-6&&DimNear(d.Dimscale,1.0)){
+      var ds=(DimStyleTableRecord)tr.GetObject(d.DimensionStyle,OpenMode.ForRead);
+      if(d.Dimtxt>0&&d.Dimtxt<ds.Dimtxt*0.1)d.Dimtxt=ds.Dimtxt;
+     }
+     if(!defaultText){d.TextPosition=textPos;d.UsingDefaultTextPosition=false;}
+     d.RecomputeDimensionBlock(true);
+    }
+   }
+   if(say!=null)say("AB DIMSTYLES UPDATED | count="+updated);
+  }
   static NativeABDimState PreserveNativeABDim(Dimension d,Transaction tr,EditStats stats){
    var before=CaptureNativeABDim(d,tr);
    bool linear=d is RotatedDimension||d is AlignedDimension;
-   bool changed=NativeABNeedsBoldTick(d,tr);
+   bool hasTick=NativeABNeedsBoldTick(d,tr);
    bool bothTicks=linear&&NativeABBothTicks(d,tr);
    double scale=before.Values[0];
    bool known=linear&&before.Annotative!=AnnotativeStates.True&&scale>0&&!double.IsInfinity(scale)&&!double.IsNaN(scale);
-   double gap=before.Values[6];
-   if(linear&&d.DimensionText!=" ")gap=NativeABGap(gap,scale,before.Glyph,before.Values[9],before.Values[1],before.Annotative==AnnotativeStates.True);
-   // Only normalize native linear dimensions with a known graphic scale.
-   // DIMLFAC is deliberately never changed: it is a measurement multiplier.
    bool normalize=known&&!DimNear(scale,1);
    double k=normalize?scale:1;
-   bool extend=known&&bothTicks&&before.Values[3]>0&&(before.Tick>0||before.Arrow>0);
-   bool gapChanged=!DimNear(gap,before.Values[6]);
-   if(changed||gapChanged||normalize||extend){
+   double modelTxt=before.Values[9]>0?before.Values[9]:before.Values[1]*k;
+   double wantGap=before.Values[6]*k;
+   if(known&&d.DimensionText!=" "&&modelTxt>0)wantGap=ClampDimProportion(before.Values[6]*k,modelTxt,0.25,0.45,0.30,true,false);
+   double wantTickSize=before.Tick>0?before.Tick*k:before.Arrow*k;
+   if(known&&hasTick&&modelTxt>0)wantTickSize=ClampDimProportion(wantTickSize,modelTxt,0.35,0.60,0.50,false,false);
+   double wantExt=before.Values[3]*k;
+   if(known&&bothTicks&&modelTxt>0)wantExt=ClampDimProportion(before.Values[3]*k,modelTxt,0.35,0.60,0.45,false,false);
+   bool tickNeedsUpdate=hasTick&&(!DimNear(before.Tick,0)||!DimNear(before.Arrow*k,wantTickSize)||!ArrowSignature(d,tr).Contains(ArchTickName));
+   bool extNeedsUpdate=known&&bothTicks&&(!DimNear(before.Values[3]*k,wantExt)||!DimNear(before.Values[5]*k,wantExt));
+   bool gapChanged=known&&!DimNear(wantGap,before.Values[6]*k);
+   if(tickNeedsUpdate||gapChanged||normalize||extNeedsUpdate){
     if(!d.IsWriteEnabled)d.UpgradeOpen();
     bool defaultText=d.UsingDefaultTextPosition;Point3d textPosition=d.TextPosition;
-    if(changed)ApplyBoldTick(d,tr,d.Dimtxt);
     if(normalize){
      // Materialize all length-valued graphics in model units, not paper.
      // Fixed-height font already specifies model height and must NOT scale.
      d.Dimscale=1;
-     d.Dimtxt=before.Values[9]>0?before.Values[9]:before.Values[1]*k;
+     d.Dimtxt=modelTxt;
      d.Dimexe=before.Values[3]*k;d.Dimexo=before.Values[4]*k;
      d.Dimdle=before.Values[5]*k;d.Dimdli=before.Values[7]*k;
      d.Dimcen=before.Values[8]*k;d.Dimfxlen=before.Values[10]*k;
@@ -206,25 +263,28 @@ namespace CadSheetExport {
      foreach(int index in new[]{3,4,5,7,8,10})before.Values[index]*=k;
      before.Tick*=k;before.Arrow*=k;
     }
-    d.Dimgap=gap*k;before.Values[6]=gap*k;
-    if(extend){
-     // DIMDLE = DIMEXE, measured from the tick intersection on each axis.
-     // For the custom tick, add its overhang to the arrow definition itself.
-     double extension=d.Dimexe;
-     d.Dimdle=extension;before.Values[5]=extension;
-     if(d.Dimasz>0&&d.Dimtsz==0){
-      var id=NativeABExtendedTick(d.Database,tr,extension/d.Dimasz);
-      using(var data=d.GetDimstyleData()){
-       data.Dimsah=false;data.Dimblk=id;d.SetDimstyleData(data);
-      }
-      // Source style assignment must not modify the approved measured scale.
-      d.Dimlfac=before.Values[2];
-     }
+    if(tickNeedsUpdate){
+     ApplyBoldTick(d,tr,modelTxt>0?modelTxt:d.Dimtxt);
+     d.Dimtsz=0;d.Dimasz=wantTickSize;
+     before.Tick=0;before.Arrow=wantTickSize;
     }
+    if(known&&d.DimensionText!=" "){
+     d.Dimgap=wantGap;before.Values[6]=wantGap;
+    }else if(normalize){
+     d.Dimgap=before.Values[6]*k;before.Values[6]=d.Dimgap;
+    }
+    if(extNeedsUpdate){
+     // Native _ArchTick honors DIMDLE directly, making horizontal and
+     // witness overhangs equal without custom extended tick blocks.
+     d.Dimexe=wantExt;d.Dimdle=wantExt;
+     before.Values[3]=wantExt;before.Values[5]=wantExt;
+    }
+    // Preserve measurement scale factor as captured.
+    d.Dimlfac=before.Values[2];
     if(!defaultText){d.TextPosition=textPosition;d.UsingDefaultTextPosition=false;}
     d.RecomputeDimensionBlock(true);
    }
-   var verified=changed||gapChanged||normalize||extend?AssertNativeABDim(d,tr,before,changed):before;
+   var verified=tickNeedsUpdate||gapChanged||normalize||extNeedsUpdate?AssertNativeABDim(d,tr,before,tickNeedsUpdate):before;
    stats.DimNormalized++;
    return verified;
   }
@@ -492,9 +552,10 @@ namespace CadSheetExport {
         throw new System.Exception("AB relative draw order repair failed | "+layoutName);
       }
      }
-     // Reset Revit feet-to-mm DIMLFAC=304.8 on metric drawings before
+     // Standardize root DimStyleTableRecords directly (Dimscale=1, Dimlfac=1 on
+     // metric DBs, native _ArchTick, Dimexe==Dimdle, clean Dimgap) before
      // capturing/preserving native dimensions.
-     NormalizeRevitUnitDimLfac(db,tr,say);
+     NormalizeNativeABDimStyles(db,tr,say);
      // Include dimensions inside retained source blocks, not just direct
      // Model/Paper entities. Do not edit external Xrefs or global styles.
      foreach(var d in NativeABReachableDims(tr,ms,paper)){
@@ -1053,9 +1114,9 @@ namespace CadSheetExport {
      // Regression values taken from the actual KC.01.02 DIMCHECK:
      // fixed Arial 250, DIMSCALE 304.8, source DIMGAP .0328084.
      double reported=NativeABGap(0.0328084,304.8,250,250,255.065,false);
-     if(!DimNear(reported,62.5/304.8)||!DimNear(reported*304.8,62.5)||
-        !DimNear(NativeABGap(-0.0328084,304.8,250,250,255.065,false),-62.5/304.8)||
-        !DimNear(NativeABGap(0.5,304.8,250,250,255.065,false),0.5)||
+     if(!DimNear(reported,75.0/304.8)||!DimNear(reported*304.8,75.0)||
+        !DimNear(NativeABGap(-0.0328084,304.8,250,250,255.065,false),-75.0/304.8)||
+        !DimNear(NativeABGap(0.3,304.8,250,250,255.065,false),0.3)||
         !DimNear(NativeABGap(0.0328084,0,250,250,255.065,true),0.0328084))
       throw new System.Exception("AB reported fixed-height DIMGAP fixture failed");
      foreach(double scale in new[]{1.0,10.0,20.0,25.0,50.0,100.0,200.0,304.8}){
@@ -1063,12 +1124,10 @@ namespace CadSheetExport {
       ms.AppendEntity(d);tr.AddNewlyCreatedDBObject(d,true);
       d.Annotative=AnnotativeStates.False;d.Dimtxt=2.5;d.Dimscale=scale;d.Dimlfac=0.5;d.Dimtsz=1.25;d.Dimexe=1;d.Dimexo=1;d.Dimgap=0.05;d.Dimtad=1;
       d.RecomputeDimensionBlock(true);
-      var before=CaptureNativeABDim(d,tr);
-      double gapExpected=0.25*(before.Glyph>0?before.Glyph:2.5*scale)/scale;
-      gapExpected=Math.Max(0.05,gapExpected);
       PreserveNativeABDim(d,tr,new EditStats());
-      if(!DimNear(d.Dimgap,gapExpected*scale)||!DimNear(d.Dimscale,1)||!DimNear(d.Dimtxt,2.5*scale)||!DimNear(d.Dimlfac,0.5)||
-       !DimNear(d.Dimasz,1.25*scale)||!DimNear(d.Dimdle,d.Dimexe)||!ArrowSignature(d,tr).Contains("_AB_EXT_"))
+      double modelTxt=2.5*scale;
+      if(!DimNear(d.Dimgap,0.30*modelTxt)||!DimNear(d.Dimscale,1)||!DimNear(d.Dimtxt,modelTxt)||!DimNear(d.Dimlfac,0.5)||
+       !DimNear(d.Dimasz,0.50*modelTxt)||!DimNear(d.Dimdle,d.Dimexe)||!DimNear(d.Dimexe,1.0*scale)||!ArrowSignature(d,tr).Contains(ArchTickName))
        throw new System.Exception("AB preserved native DIM fixture failed "+scale);
      }
      // Actual fixed-height style fixture, not just scalar arithmetic.
@@ -1085,22 +1144,25 @@ namespace CadSheetExport {
       d.Annotative=AnnotativeStates.False;d.Dimscale=304.8;d.Dimtxt=255.065;d.Dimlfac=1;
       d.Dimtsz=0.393701;d.Dimexe=0.393701;d.Dimgap=0.0328084;d.Dimtad=1;
       d.UsingDefaultTextPosition=true;d.RecomputeDimensionBlock(true);
-      var before=CaptureNativeABDim(d,tr);
       PreserveNativeABDim(d,tr,new EditStats());
       double distance=Math.Abs((d.TextPosition-d.DimLinePoint).DotProduct(normal));
-      if(!DimNear(d.Dimgap,62.5)||!DimNear(d.Dimscale,1)||!DimNear(d.Dimtxt,250)||!DimNear(d.Dimdle,d.Dimexe)||!DimNear(d.Dimexe,0.393701*304.8)||
-         !DimNear(RawDimLength(d).Value,1200)||distance>1000)
+      if(!DimNear(d.Dimgap,75.0)||!DimNear(d.Dimscale,1)||!DimNear(d.Dimtxt,250)||!DimNear(d.Dimdle,d.Dimexe)||!DimNear(d.Dimexe,0.393701*304.8)||
+         !DimNear(d.Dimasz,0.393701*304.8)||!ArrowSignature(d,tr).Contains(ArchTickName)||!DimNear(RawDimLength(d).Value,1200)||distance>1000)
        throw new System.Exception("AB real reported-scale DIM position fixture failed | distance="+DimNum(distance));
      }
      tr.Abort();
     }});
    }
-   // Revit mm drawing exported with DIMLFAC=304.8 on style and explicit entity override.
+   // Revit mm drawing exported with DIMSCALE=304.8 & DIMLFAC=304.8 on root DimStyle:
+   // verify both exported dim AND a brand-new dim drawn with that root DimStyle match cleanly.
    using(var db=new Database(true,true)){
     db.Insunits=UnitsValue.Millimeters;
     InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+     var tt=(TextStyleTable)tr.GetObject(db.TextStyleTableId,OpenMode.ForWrite);
+     var font=new TextStyleTableRecord{Name="AP_REVIT_FIXED_250",FileName="txt.shx",TextSize=250};
+     var fontId=tt.Add(font);tr.AddNewlyCreatedDBObject(font,true);
      var dst=(DimStyleTable)tr.GetObject(db.DimStyleTableId,OpenMode.ForWrite);
-     var ds=new DimStyleTableRecord{Name="AP_REVIT_3048",Dimlfac=304.8,Dimtxt=2.5,Dimscale=1};
+     var ds=new DimStyleTableRecord{Name="AP_REVIT_3048",Dimlfac=304.8,Dimscale=304.8,Dimtxt=255.065,Dimtsz=0.393701,Dimexe=0.393701,Dimdle=0,Dimgap=0.0328084,Dimtxsty=fontId};
      var dsid=dst.Add(ds);tr.AddNewlyCreatedDBObject(ds,true);
      var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
      var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
@@ -1108,13 +1170,19 @@ namespace CadSheetExport {
      var d2=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(6050,0,0),new Point3d(3025,800,0),"",db.Dimstyle){Dimlfac=304.8};
      ms.AppendEntity(d1);tr.AddNewlyCreatedDBObject(d1,true);
      ms.AppendEntity(d2);tr.AddNewlyCreatedDBObject(d2,true);
-     NormalizeRevitUnitDimLfac(db,tr,say);
+     NormalizeNativeABDimStyles(db,tr,say);
      PreserveNativeABDim(d1,tr,new EditStats());
      PreserveNativeABDim(d2,tr,new EditStats());
+     var dNew=new RotatedDimension(0,new Point3d(0,0,0),new Point3d(6050,0,0),new Point3d(3025,1200,0),"",dsid);
+     ms.AppendEntity(dNew);tr.AddNewlyCreatedDBObject(dNew,true);
+     dNew.RecomputeDimensionBlock(true);
      var dsCheck=(DimStyleTableRecord)tr.GetObject(dsid,OpenMode.ForRead);
-     if(!DimNear(dsCheck.Dimlfac,1)||!DimNear(d1.Dimlfac,1)||!DimNear(d2.Dimlfac,1)||
-        !DimNear(RawDimLength(d1).Value*d1.Dimlfac,6050)||!DimNear(RawDimLength(d2).Value*d2.Dimlfac,6050))
-      throw new System.Exception("AB Revit DIMLFAC=304.8 normalization fixture failed");
+     if(!DimNear(dsCheck.Dimscale,1)||!DimNear(dsCheck.Dimlfac,1)||!DimNear(dsCheck.Dimtxt,250)||
+        !DimNear(dsCheck.Dimdle,dsCheck.Dimexe)||!DimNear(dsCheck.Dimgap,75)||DimArrowName(dsCheck.Dimblk,tr)!=ArchTickName||
+        !DimNear(d1.Dimscale,1)||!DimNear(d1.Dimlfac,1)||!DimNear(d2.Dimlfac,1)||
+        !DimNear(dNew.Dimscale,1)||!DimNear(dNew.Dimlfac,1)||!DimNear(dNew.Dimdle,dNew.Dimexe)||
+        !ArrowSignature(dNew,tr).Contains(ArchTickName)||!DimNear(RawDimLength(dNew).Value*dNew.Dimlfac,6050))
+      throw new System.Exception("AB root DimStyle normalization & new-dim parity fixture failed");
      tr.Abort();
     }});
    }

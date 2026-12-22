@@ -1,5 +1,5 @@
 ﻿param(
-  [string]$Version = '2.7.22',
+  [string]$Version = '2.7.23',
   [string]$StageDir = $(if ($env:AP_STAGE_DIR) { $env:AP_STAGE_DIR } elseif ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'ap-cad-build\multihost-stage' } else { Join-Path (Get-Location).Path '.build-work\multihost-stage' })
 )
 $ErrorActionPreference = 'Stop'

@@ -155,15 +155,15 @@ namespace CadSheetExport {
   // A fixed-height text style overrides DIMTXT. Give projected dimensions a
   // private variable-height copy of that style rather than modify the shared
   // source style or allow a large fixed height to survive the projection.
-  static void NormalizeFixedDimText(Dimension d,Transaction tr,ref double textHeight){
-   using(var data=d.GetDimstyleData()){
-   if(data.Dimtxsty.IsNull)return;
-   var style=tr.GetObject(data.Dimtxsty,OpenMode.ForRead) as TextStyleTableRecord;
-   if(style==null||style.TextSize<=0)return;
-   textHeight=style.TextSize;
-   var table=(TextStyleTable)tr.GetObject(d.Database.TextStyleTableId,OpenMode.ForRead);
+  static ObjectId EnsureVariableHeightTextStyle(Database db,Transaction tr,ObjectId textStyleId,out double fixedSize){
+   fixedSize=0;
+   if(textStyleId.IsNull)return textStyleId;
+   var style=tr.GetObject(textStyleId,OpenMode.ForRead) as TextStyleTableRecord;
+   if(style==null||style.TextSize<=0)return textStyleId;
+   fixedSize=style.TextSize;
+   var table=(TextStyleTable)tr.GetObject(db.TextStyleTableId,OpenMode.ForRead);
    string name="AP_CSE_DIM_TEXT_"+style.Handle.ToString();
-   ObjectId id;
+   ObjectId id=ObjectId.Null;
    if(table.Has(name)){
     id=table[name];
     var existing=(TextStyleTableRecord)tr.GetObject(id,OpenMode.ForRead);
@@ -171,14 +171,22 @@ namespace CadSheetExport {
      name+="_"+Guid.NewGuid().ToString("N").Substring(0,8);
      id=ObjectId.Null;
     }
-   }else id=ObjectId.Null;
+   }
    if(id.IsNull){
     if(!table.IsWriteEnabled)table.UpgradeOpen();
     var copy=(TextStyleTableRecord)style.Clone();copy.Name=name;copy.TextSize=0;
     id=table.Add(copy);tr.AddNewlyCreatedDBObject(copy,true);
    }
-   data.Dimtxsty=id;
-   d.SetDimstyleData(data);
+   return id;
+  }
+  static void NormalizeFixedDimText(Dimension d,Transaction tr,ref double textHeight){
+   using(var data=d.GetDimstyleData()){
+    double fixedSize;
+    var id=EnsureVariableHeightTextStyle(d.Database,tr,data.Dimtxsty,out fixedSize);
+    if(fixedSize<=0||id==data.Dimtxsty)return;
+    textHeight=fixedSize;
+    data.Dimtxsty=id;
+    d.SetDimstyleData(data);
    }
   }
   static void EditTransform(Entity e,Matrix3d xf,Transaction tr){
@@ -376,59 +384,74 @@ namespace CadSheetExport {
   }
   // Paper-size rules, not global style changes. Preserve valid source sizes,
   // zero tick size (arrowhead mode), and the negative DIMGAP text-frame flag.
+  // Clamp a dimension graphic length cleanly relative to text height.
+  static double ClampDimProportion(double value,double height,double minRatio,double maxRatio,double defaultRatio,bool signed=false,bool keepZero=false){
+   if(value==0&&keepZero)return 0;
+   double v=Math.Abs(value);
+   if(double.IsNaN(v)||double.IsInfinity(v)||height<=0||v<height*minRatio||v>height*maxRatio)v=height*defaultRatio;
+   return signed&&value<0?-v:v;
+  }
   static double PaperDimAccessory(double source,double factor,double height,double minRatio,double maxRatio,double defaultRatio,bool signed,bool keepZero){
    if(source==0&&keepZero)return 0;
-   double v=Math.Abs(source*factor);
-   if(double.IsNaN(v)||double.IsInfinity(v)||v<height*minRatio||v>height*maxRatio)v=height*defaultRatio;
-   return signed&&source<0?-v:v;
+   return ClampDimProportion(source*factor,height,minRatio,maxRatio,defaultRatio,signed,keepZero);
   }
-  static void NormalizePaperDimAccessories(Dimension d,double tick,double arrow,double gap,double factor,double height){
-   d.Dimtsz=PaperDimAccessory(tick,factor,height,0.25,1.0,0.5,false,true);
-   // Architectural tick / oblique / dot arrow blocks also use DIMASZ
-   // when DIMTSZ is zero. Keep their existing block type and scale it.
-   d.Dimasz=PaperDimAccessory(arrow,factor,height,0.25,1.5,0.75,false,true);
-   d.Dimgap=PaperDimAccessory(gap,factor,height,0.1,0.5,0.25,true,true);
+  static bool IsLinearTickDimension(Dimension d,Transaction tr){
+   if(!(d is RotatedDimension||d is AlignedDimension))return false;
+   if(d.Dimtsz>0)return true;
+   using(var data=d.GetDimstyleData()){
+    return IsTickArrow(data.Dimsah?data.Dimblk1:data.Dimblk,tr)||IsTickArrow(data.Dimsah?data.Dimblk2:data.Dimblk,tr);
+   }
   }
-  const string BoldTickName="AP_CSE_REVIT_BOLD_TICK_V1";
-  const double BoldTickWidthRatio=0.24;
+  static void NormalizePaperDimAccessories(Dimension d,Transaction tr,double tick,double arrow,double gap,double factor,double height){
+   bool isTick=tick>0||IsLinearTickDimension(d,tr);
+   if(isTick){
+    d.Dimtsz=0;
+    double rawTick=(tick>0?tick:arrow)*factor;
+    d.Dimasz=ClampDimProportion(rawTick,height,0.35,0.60,0.50,false,false);
+   }else{
+    d.Dimtsz=0;
+    d.Dimasz=PaperDimAccessory(arrow,factor,height,0.25,1.0,0.75,false,true);
+   }
+   // Keep text cleanly offset above the dim line (never 0 or cramped).
+   d.Dimgap=ClampDimProportion(gap*factor,height,0.25,0.45,0.30,true,false);
+  }
+  const string ArchTickName="_ArchTick";
+  const double ArchTickWidthRatio=0.15;
+  const string BoldTickName=ArchTickName;
   static string DimArrowName(ObjectId id,Transaction tr){
    if(id.IsNull)return "";
    var b=tr.GetObject(id,OpenMode.ForRead) as BlockTableRecord;
    return b==null?"":b.Name;
   }
-  static bool IsBoldTickDefinition(BlockTableRecord b,Transaction tr){
-   var ids=b.Cast<ObjectId>().ToArray();
-   if(ids.Length!=1)return false;
-   var p=tr.GetObject(ids[0],OpenMode.ForRead) as Polyline;
-   if(p==null||p.Closed||p.NumberOfVertices!=2)return false;
-   const double a=0.3535533905932738;
-   return p.GetPoint2dAt(0).GetDistanceTo(new Point2d(-a,-a))<1e-8&&
-    p.GetPoint2dAt(1).GetDistanceTo(new Point2d(a,a))<1e-8&&
-    DimNear(p.GetStartWidthAt(0),BoldTickWidthRatio)&&DimNear(p.GetEndWidthAt(0),BoldTickWidthRatio);
-  }
-  static ObjectId EnsureBoldTick(Database db,Transaction tr){
+  // Use AutoCAD's reserved built-in "_ArchTick" block name so AutoCAD natively
+  // honors DIMDLE, keeps the dim line continuous through the tick (no gap),
+  // and never flips ticks outside with a 2*DIMASZ tail on short dimensions.
+  static ObjectId EnsureArchTick(Database db,Transaction tr){
    var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
-   string name=BoldTickName;int suffix=0;
-   while(bt.Has(name)){
-    var b=(BlockTableRecord)tr.GetObject(bt[name],OpenMode.ForRead);
-    if(IsBoldTickDefinition(b,tr))return b.ObjectId;
-    name=BoldTickName+"_"+(++suffix);
+   if(bt.Has(ArchTickName)){
+    var existing=(BlockTableRecord)tr.GetObject(bt[ArchTickName],OpenMode.ForRead);
+    if(existing.Cast<ObjectId>().Any(x=>!x.IsErased))return existing.ObjectId;
+    if(!existing.IsWriteEnabled)existing.UpgradeOpen();
+    var p=new Polyline(2);
+    p.SetDatabaseDefaults(db);p.Layer="0";p.ColorIndex=0;p.LineWeight=LineWeight.ByBlock;
+    p.AddVertexAt(0,new Point2d(-0.5,-0.5),0,ArchTickWidthRatio,ArchTickWidthRatio);
+    p.AddVertexAt(1,new Point2d(0.5,0.5),0,0,0);
+    existing.AppendEntity(p);tr.AddNewlyCreatedDBObject(p,true);
+    return existing.ObjectId;
    }
    if(!bt.IsWriteEnabled)bt.UpgradeOpen();
-   var def=new BlockTableRecord{Name=name,Origin=Point3d.Origin};
+   var def=new BlockTableRecord{Name=ArchTickName,Origin=Point3d.Origin};
    var id=bt.Add(def);tr.AddNewlyCreatedDBObject(def,true);
-   // A true-width polyline, not display lineweight. Its unit length is
-   // centred on the dimension endpoint and scaled by native DIMASZ.
-   const double a=0.3535533905932738;
    var stroke=new Polyline(2);
    stroke.SetDatabaseDefaults(db);
    stroke.Layer="0";stroke.ColorIndex=0;
-   stroke.LineWeight=LineWeight.LineWeight000;
-   stroke.AddVertexAt(0,new Point2d(-a,-a),0,BoldTickWidthRatio,BoldTickWidthRatio);
-   stroke.AddVertexAt(1,new Point2d(a,a),0,0,0);
+   stroke.LineWeight=LineWeight.ByBlock;
+   stroke.AddVertexAt(0,new Point2d(-0.5,-0.5),0,ArchTickWidthRatio,ArchTickWidthRatio);
+   stroke.AddVertexAt(1,new Point2d(0.5,0.5),0,0,0);
    def.AppendEntity(stroke);tr.AddNewlyCreatedDBObject(stroke,true);
    return id;
   }
+  static ObjectId EnsureBoldTick(Database db,Transaction tr)=>EnsureArchTick(db,tr);
   static bool IsTickArrow(ObjectId id,Transaction tr){
    if(id.IsNull)return false;
    var b=tr.GetObject(id,OpenMode.ForRead) as BlockTableRecord;
@@ -461,29 +484,93 @@ namespace CadSheetExport {
     bool first=nativeTick||IsTickArrow(data.Dimsah?data.Dimblk1:data.Dimblk,tr);
     bool second=nativeTick||IsTickArrow(data.Dimsah?data.Dimblk2:data.Dimblk,tr);
     if(!first&&!second)return;
-    var bold=EnsureBoldTick(d.Database,tr);
+    var arch=EnsureArchTick(d.Database,tr);
     double size=nativeTick?d.Dimtsz:d.Dimasz;
     if(size<=0)size=height*0.5;
-    double oldLfac=d.Dimlfac,oldGap=d.Dimgap;
+    double oldLfac=d.Dimlfac,oldGap=d.Dimgap,oldExe=d.Dimexe,oldDle=d.Dimdle;
     data.Dimtsz=0;data.Dimasz=size;
     if(first&&second){
-     data.Dimsah=false;data.Dimblk=bold;
+     data.Dimsah=false;data.Dimblk=arch;
     }else{
      var b1=data.Dimsah?data.Dimblk1:data.Dimblk;
      var b2=data.Dimsah?data.Dimblk2:data.Dimblk;
-     data.Dimsah=true;data.Dimblk1=first?bold:b1;data.Dimblk2=second?bold:b2;
+     data.Dimsah=true;data.Dimblk1=first?arch:b1;data.Dimblk2=second?arch:b2;
     }
     d.SetDimstyleData(data);
-    d.Dimtsz=0;d.Dimasz=size;d.Dimlfac=oldLfac;d.Dimgap=oldGap;
+    d.Dimtsz=0;d.Dimasz=size;d.Dimlfac=oldLfac;d.Dimgap=oldGap;d.Dimexe=oldExe;d.Dimdle=oldDle;
    }
   }
-  static void NormalizeWitnessLines(Dimension d,double exe,double exo,double dle,double factor,double height){
-   // DIMEXE: projection past dimension line; DIMEXO: offset at measured
-   // point; DIMDLE: extension of dimension line, if supported by arrow type.
-   // Keep reasonable projected source values including intentional zeros.
-   d.Dimexe=PaperDimAccessory(exe,factor,height,0.15,0.6,0.4,false,true);
-   d.Dimexo=PaperDimAccessory(exo,factor,height,0.15,0.6,0.4,false,true);
-   d.Dimdle=PaperDimAccessory(dle,factor,height,0.15,0.75,0.4,false,true);
+  static void NormalizeWitnessLines(Dimension d,Transaction tr,double exe,double exo,double dle,double factor,double height){
+   // Equal horizontal (DIMDLE) and witness (DIMEXE) overhang for tick dimensions.
+   bool isTick=IsLinearTickDimension(d,tr);
+   double ext=ClampDimProportion(exe*factor,height,0.35,0.60,0.45,false,!isTick);
+   d.Dimexe=ext;
+   d.Dimexo=ClampDimProportion(exo*factor,height,0.20,0.60,0.40,false,true);
+   d.Dimdle=isTick?ext:ClampDimProportion(dle*factor,height,0.35,0.60,0.45,false,true);
+  }
+  // Normalize root DimStyleTableRecords in Model C directly to paper-mm values
+  // (Dimscale=1, Dimlfac=1, _ArchTick, Dimexe==Dimdle, clean Dimgap, variable TextStyle)
+  // so drawing new dimensions directly with any exported DimStyle matches cleanly.
+  static void NormalizePaperDimStyles(Database db,Transaction tr,Action<string> say=null){
+   var styleHeights=new Dictionary<ObjectId,double>();
+   var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+   var ms=(BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace],OpenMode.ForRead);
+   foreach(ObjectId eid in ms){
+    if(eid.IsErased)continue;
+    var d=EditEntity(tr,eid,OpenMode.ForRead) as Dimension;
+    if(d==null||d.DimensionStyle.IsNull)continue;
+    if(!styleHeights.ContainsKey(d.DimensionStyle)&&PaperDimHeightOK(d.Dimtxt))styleHeights[d.DimensionStyle]=d.Dimtxt;
+   }
+   var dst=(DimStyleTable)tr.GetObject(db.DimStyleTableId,OpenMode.ForRead);
+   int updated=0;
+   foreach(ObjectId id in dst){
+    if(id.IsErased)continue;
+    var ds=tr.GetObject(id,OpenMode.ForRead) as DimStyleTableRecord;
+    if(ds==null||ds.IsDependent)continue;
+    double scale=ds.Dimscale>0&&!double.IsNaN(ds.Dimscale)&&!double.IsInfinity(ds.Dimscale)?ds.Dimscale:1.0;
+    double h;
+    if(!styleHeights.TryGetValue(id,out h)){
+     double nom=ds.Dimtxt*scale;
+     h=PaperDimHeightOK(nom)?nom:DefaultPaperDimHeight;
+    }
+    double fixedSize;
+    var varFontId=EnsureVariableHeightTextStyle(db,tr,ds.Dimtxsty,out fixedSize);
+    bool nativeTick=ds.Dimtsz>0;
+    bool firstTick=nativeTick||IsTickArrow(ds.Dimsah?ds.Dimblk1:ds.Dimblk,tr);
+    bool secondTick=nativeTick||IsTickArrow(ds.Dimsah?ds.Dimblk2:ds.Dimblk,tr);
+    bool hasTick=firstTick||secondTick;
+    if(!ds.IsWriteEnabled)ds.UpgradeOpen();
+    ds.Annotative=AnnotativeStates.False;
+    ds.Dimscale=1.0;
+    ds.Dimlfac=1.0;
+    if(fixedSize>0&&!varFontId.IsNull)ds.Dimtxsty=varFontId;
+    ds.Dimtxt=h;
+    if(hasTick){
+     var arch=EnsureArchTick(db,tr);
+     double rawTick=(nativeTick?ds.Dimtsz:ds.Dimasz)*scale;
+     ds.Dimtsz=0;
+     ds.Dimasz=ClampDimProportion(rawTick,h,0.35,0.60,0.50,false,false);
+     if(firstTick&&secondTick){ds.Dimsah=false;ds.Dimblk=arch;}
+     else{
+      var b1=ds.Dimsah?ds.Dimblk1:ds.Dimblk;
+      var b2=ds.Dimsah?ds.Dimblk2:ds.Dimblk;
+      ds.Dimsah=true;ds.Dimblk1=firstTick?arch:b1;ds.Dimblk2=secondTick?arch:b2;
+     }
+     double ext=ClampDimProportion(ds.Dimexe*scale,h,0.35,0.60,0.45,false,false);
+     ds.Dimexe=ext;ds.Dimdle=ext;
+    }else{
+     ds.Dimtsz=0;
+     ds.Dimasz=ClampDimProportion(ds.Dimasz*scale,h,0.25,1.0,0.75,false,true);
+     ds.Dimexe=ClampDimProportion(ds.Dimexe*scale,h,0.35,0.60,0.45,false,true);
+     ds.Dimdle=ClampDimProportion(ds.Dimdle*scale,h,0.35,0.60,0.45,false,true);
+    }
+    ds.Dimexo=ClampDimProportion(ds.Dimexo*scale,h,0.20,0.60,0.40,false,true);
+    ds.Dimgap=ClampDimProportion(ds.Dimgap*scale,h,0.25,0.45,0.30,true,false);
+    ds.Dimdli=PaperLength(ds.Dimdli,scale,7.5,30);
+    ds.Dimcen=PaperLength(ds.Dimcen,scale,0,15);
+    updated++;
+   }
+   if(updated>0&&say!=null)say("PAPER DIMSTYLE NORMALIZED | count="+updated);
   }
   static void NormalizePaperDimension(Dimension d,Transaction tr,EditStats stats){
    // Capture the measurement and the complete original override text before
@@ -507,8 +594,8 @@ namespace CadSheetExport {
    d.Annotative=AnnotativeStates.False;
    d.Dimscale=1;
    d.Dimtxt=wanted;
-   NormalizePaperDimAccessories(d,tick,asz,gap,graphicFactor,wanted);
-   NormalizeWitnessLines(d,exe,exo,dle,graphicFactor,wanted);
+   NormalizePaperDimAccessories(d,tr,tick,asz,gap,graphicFactor,wanted);
+   NormalizeWitnessLines(d,tr,exe,exo,dle,graphicFactor,wanted);
    ApplyBoldTick(d,tr,wanted);
    d.Dimdli=PaperLength(dli,graphicFactor,7.5,30);
    d.Dimcen=PaperLength(cen,graphicFactor,0,15);
@@ -524,8 +611,8 @@ namespace CadSheetExport {
     if(corrected!=original)d.DimensionText=corrected;
     d.ResetTextDefinedSize();
     d.Dimtxt=DefaultPaperDimHeight;
-    NormalizePaperDimAccessories(d,tick,asz,gap,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
-    NormalizeWitnessLines(d,exe,exo,dle,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
+    NormalizePaperDimAccessories(d,tr,tick,asz,gap,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
+    NormalizeWitnessLines(d,tr,exe,exo,dle,graphicFactor*DefaultPaperDimHeight/wanted,DefaultPaperDimHeight);
     ApplyBoldTick(d,tr,DefaultPaperDimHeight);
     d.Dimscale=1;d.Dimlfac=lfac;
     d.RecomputeDimensionBlock(true);
@@ -817,6 +904,9 @@ namespace CadSheetExport {
      }catch(System.Exception ex){throw new System.Exception("EDITABLE MODEL | "+sheet.Number+" | "+ex.Message,ex);}
     }
     if(used.Count!=clips.Count)throw new System.Exception("Editable viewport count mismatch "+used.Count+" / "+clips.Count);
+    // Standardize root DimStyleTableRecords directly to paper-mm values so
+    // drawing new dimensions with any exported DimStyle works cleanly.
+    InDb(target,()=>{using(var stTr=target.TransactionManager.StartTransaction()){NormalizePaperDimStyles(target,stTr,say);stTr.Commit();}});
     // FrameGrid uses the measured extents of the actual editable entities,
     // including whole annotations crossing a viewport. No XCLIP wrapper.
     say("PERF editable geometry ms="+total.ElapsedMilliseconds);
@@ -1016,21 +1106,25 @@ namespace CadSheetExport {
       d.Annotative=AnnotativeStates.False;d.Dimscale=1;d.Dimtxt=250;d.Dimasz=187.5;d.Dimtsz=tick;d.Dimgap=gap;d.Dimexe=2500;d.Dimexo=100;d.Dimdle=2500;d.Dimlfac=1;d.RecomputeDimensionBlock(true);
       EditTransform(d,Matrix3d.Scaling(0.01,Point3d.Origin),tr);
       NormalizePaperDimension(d,tr,stats);
-      double wantArrow=tick==0?1.875:1.25,wantGap=gap==0?0:Math.Sign(gap)*0.625;
-      if(!DimNear(d.Dimtsz,0)||!DimNear(d.Dimgap,wantGap)||!DimNear(d.Dimasz,wantArrow)||!DimNear(d.Dimexe,1)||!DimNear(d.Dimexo,1)||!DimNear(d.Dimdle,1)||!DimNear(RawDimLength(d).Value*d.Dimlfac,1000)||
-         (tick!=0&&!ArrowSignature(d,tr).Contains(BoldTickName)))
-       throw new System.Exception("Paper tick/gap fixture failed | tick="+DimNum(d.Dimtsz)+" | gap="+DimNum(d.Dimgap));
+      double wantArrow=tick==0?1.875:1.25,wantGap=Math.Abs(gap)==62.5?Math.Sign(gap)*0.625:(gap<0?-0.75:0.75);
+      if(!DimNear(d.Dimtsz,0)||!DimNear(d.Dimgap,wantGap)||!DimNear(d.Dimasz,wantArrow)||!DimNear(d.Dimexe,1.125)||!DimNear(d.Dimexo,1)||!DimNear(d.Dimdle,1.125)||!DimNear(RawDimLength(d).Value*d.Dimlfac,1000)||
+         (tick!=0&&!ArrowSignature(d,tr).Contains(ArchTickName)))
+       throw new System.Exception("Paper tick/gap fixture failed | tick="+DimNum(d.Dimtsz)+" | gap="+DimNum(d.Dimgap)+" | exe="+DimNum(d.Dimexe)+" | dle="+DimNum(d.Dimdle));
      }
     }
     tr.Abort(); // fixture never changes project drawings
    }});
-   // Model C Revit DIMLFAC=304.8 regression: normalize BEFORE viewport projection,
-   // then project at 1:100 so DimStyle stays 1.0 and entity LFAC becomes 100.0 (6050 mm).
+   // Model C Revit DIMLFAC=304.8 & root DimStyle normalization regression:
+   // normalize DIMLFAC BEFORE viewport projection, project at 1:100, then
+   // normalize root DimStyleTableRecord to paper mm (Dimscale=1, Dimlfac=1, _ArchTick).
    using(var cdb=new Database(true,true)){
     cdb.Insunits=UnitsValue.Millimeters;
     InDb(cdb,()=>{using(var ctr=cdb.TransactionManager.StartTransaction()){
+     var ctt=(TextStyleTable)ctr.GetObject(cdb.TextStyleTableId,OpenMode.ForWrite);
+     var cfont=new TextStyleTableRecord{Name="AP_C_FIXED_250",FileName="txt.shx",TextSize=250};
+     var cfontId=ctt.Add(cfont);ctr.AddNewlyCreatedDBObject(cfont,true);
      var cdst=(DimStyleTable)ctr.GetObject(cdb.DimStyleTableId,OpenMode.ForWrite);
-     var cds=new DimStyleTableRecord{Name="AP_C_REVIT_3048",Dimlfac=304.8,Dimtxt=250,Dimscale=1};
+     var cds=new DimStyleTableRecord{Name="AP_C_REVIT_3048",Dimlfac=304.8,Dimtxt=250,Dimscale=304.8,Dimtsz=0.3937,Dimexe=0.0,Dimdle=0.0,Dimgap=0.0,Dimtxsty=cfontId};
      var cdsid=cdst.Add(cds);ctr.AddNewlyCreatedDBObject(cds,true);
      var cbt=(BlockTable)ctr.GetObject(cdb.BlockTableId,OpenMode.ForRead);
      var cms=(BlockTableRecord)ctr.GetObject(cbt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
@@ -1040,9 +1134,14 @@ namespace CadSheetExport {
      NormalizeRevitUnitDimLfac(cdb,ctr,say);
      EditTransform(cd,Matrix3d.Scaling(0.01,Point3d.Origin),ctr);
      NormalizePaperDimension(cd,ctr,new EditStats());
+     NormalizePaperDimStyles(cdb,ctr,say);
      var cdsCheck=(DimStyleTableRecord)ctr.GetObject(cdsid,OpenMode.ForRead);
-     if(!DimNear(cdsCheck.Dimlfac,1)||!DimNear(RawDimLength(cd).Value,60.5)||!DimNear(cd.Dimlfac,100)||!DimNear(RawDimLength(cd).Value*cd.Dimlfac,6050))
-      throw new System.Exception("Model C Revit DIMLFAC=304.8 projection fixture failed | style="+DimNum(cdsCheck.Dimlfac)+" | raw="+DimNum(RawDimLength(cd).Value)+" | lfac="+DimNum(cd.Dimlfac));
+     var cfontCheck=(TextStyleTableRecord)ctr.GetObject(cdsCheck.Dimtxsty,OpenMode.ForRead);
+     if(!DimNear(cdsCheck.Dimlfac,1)||!DimNear(cdsCheck.Dimscale,1)||!DimNear(cdsCheck.Dimtxt,2.5)||
+        !DimNear(cdsCheck.Dimexe,cdsCheck.Dimdle)||!DimNear(cdsCheck.Dimgap,0.75)||!DimNear(cdsCheck.Dimasz,1.25)||
+        cfontCheck.TextSize!=0||DimArrowName(cdsCheck.Dimblk,ctr)!=ArchTickName||
+        !DimNear(RawDimLength(cd).Value,60.5)||!DimNear(cd.Dimlfac,100)||!DimNear(RawDimLength(cd).Value*cd.Dimlfac,6050))
+      throw new System.Exception("Model C Revit DIMLFAC/DimStyle projection fixture failed | styleScale="+DimNum(cdsCheck.Dimscale)+" | styleLfac="+DimNum(cdsCheck.Dimlfac)+" | raw="+DimNum(RawDimLength(cd).Value)+" | lfac="+DimNum(cd.Dimlfac));
      ctr.Abort();
     }});
    }
