@@ -234,6 +234,34 @@ namespace CadSheetExport {
      LinkPack.Check(flatXref);
      report("PASS: Mode C Xref fallback fixture bound and projected without leftover external references.");
     }
+    {
+     // Non-uniform block fixture: Circle + Line inside block scaled (2.0, 1.0, 1.0)
+     // must be retained intact without throwing eCannotScaleNonUniformly.
+     using(var nudb=new Database(true,true)){
+      InDb(nudb,()=>{using(var nut=nudb.TransactionManager.StartTransaction()){
+       var nubt=(BlockTable)nut.GetObject(nudb.BlockTableId,OpenMode.ForWrite);
+       var nublk=new BlockTableRecord{Name="PROBE_NONUNIFORM_BLK",Origin=Point3d.Origin};
+       ObjectId nublkId=nubt.Add(nublk);nut.AddNewlyCreatedDBObject(nublk,true);
+       var nucirc=new Circle(Point3d.Origin,Vector3d.ZAxis,10.0);
+       var nuline=new Line(new Point3d(0,0,0),new Point3d(20,0,0));
+       nublk.AppendEntity(nucirc);nut.AddNewlyCreatedDBObject(nucirc,true);
+       nublk.AppendEntity(nuline);nut.AddNewlyCreatedDBObject(nuline,true);
+       var nums=(BlockTableRecord)nut.GetObject(nubt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+       var nubr=new BlockReference(new Point3d(30,30,0),nublkId){ScaleFactors=new Scale3d(2.0,1.0,1.0)};
+       ObjectId nubrId=nums.AppendEntity(nubr);nut.AddNewlyCreatedDBObject(nubr,true);
+       var nuBounds=new EditBoundary(new[]{new Point2d(0,0),new Point2d(100,100)},Matrix3d.Identity);
+       var nuStats=new EditStats{Sheet="PROBE-NONUNIFORM",Log=report};
+       EditPhysicalEntity(nudb,nut,nums,nubrId,nuBounds,nuStats,0);
+       if(nuStats.NonUniformRetained!=1||nuStats.Order.Count!=1)
+        throw new System.Exception("Non-uniform block fixture count mismatch: retained="+nuStats.NonUniformRetained+" | order="+nuStats.Order.Count);
+       var keptBr=nut.GetObject(nuStats.Order[0],OpenMode.ForRead) as BlockReference;
+       if(keptBr==null||keptBr.IsErased||Math.Abs(keptBr.ScaleFactors.X-2.0)>1e-6||Math.Abs(keptBr.ScaleFactors.Y-1.0)>1e-6)
+        throw new System.Exception("Non-uniform block was not retained intact.");
+       nut.Abort();
+      }});
+     }
+     report("PASS: Mode C non-uniform scaled block retained intact without eCannotScaleNonUniformly.");
+    }
     }if(mode=="B"||mode=="ALL"){report("PREFLIGHT: mixed layout merge");string mixed=Path.Combine(folder,"Lmixed.dwg");
     Merge(layoutTests,mixed,DwgVersion.AC1032,report);
     using(var verified=Open(mixed)){

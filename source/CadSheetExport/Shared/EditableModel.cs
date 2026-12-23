@@ -82,12 +82,13 @@ namespace CadSheetExport {
    }
   }
   sealed class EditStats {
-   public int Kept,Trimmed,Outside,Expanded,DimNormalized,DimResized;
+   public int Kept,Trimmed,Outside,Expanded,DimNormalized,DimResized,NonUniformRetained;
    public double SheetScale=1.0;
    public readonly Dictionary<string,int> NativeBoundary=new Dictionary<string,int>(StringComparer.Ordinal);
    public void Note(Entity e){string k=e.GetType().Name;int n;NativeBoundary.TryGetValue(k,out n);NativeBoundary[k]=n+1;}
    public readonly List<ObjectId> Order=new List<ObjectId>();
    public string Sheet;
+   public Action<string> Log;
   }
   sealed class EditRecord {
    public string Handle,Kind;
@@ -291,7 +292,18 @@ namespace CadSheetExport {
    }
    if(im.ReactorId.IsNull)throw new System.Exception("Editable raster reactor missing: "+im.Handle);
   }
+  static bool IsNonUniformScale(BlockReference br){
+   var s=br.ScaleFactors;
+   double ax=Math.Abs(s.X),ay=Math.Abs(s.Y),az=Math.Abs(s.Z);
+   double tol=Math.Max(1e-6,Math.Max(ax,Math.Max(ay,az))*1e-6);
+   return Math.Abs(ax-ay)>tol||Math.Abs(ax-az)>tol;
+  }
   static List<ObjectId> ExpandEditBlock(Database db,Transaction tr,BlockTableRecord model,BlockReference br,EditStats stats,bool nativeLayout=false){
+   bool ignored;
+   return ExpandEditBlock(db,tr,model,br,stats,out ignored,nativeLayout);
+  }
+  static List<ObjectId> ExpandEditBlock(Database db,Transaction tr,BlockTableRecord model,BlockReference br,EditStats stats,out bool nativeRetained,bool nativeLayout=false){
+   nativeRetained=false;
    var definition=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
    if(definition.IsFromExternalReference||definition.IsFromOverlayReference)throw new System.Exception("Cannot expand unbound Xref "+definition.Name);
    var source=EditDrawOrder(definition,tr);
@@ -300,15 +312,25 @@ namespace CadSheetExport {
    if(input.Count>0){
     var map=new IdMapping();db.DeepCloneObjects(input,model.ObjectId,map,false);
     var mapped=EditMap(map);
-    foreach(ObjectId id in source){
-     ObjectId newid;if(!mapped.TryGetValue(id,out newid))throw new System.Exception("Block content clone failed: "+definition.Name);
-     var e=EditEntity(tr,newid,OpenMode.ForWrite);
-     if(e==null||!e.OwnerId.Equals(model.ObjectId))throw new System.Exception("Invalid editable block child");
-     InheritBlockStyle(e,br);
-     double? signed=nativeLayout&&e is Dimension nd&&Math.Abs(Vector3d.XAxis.TransformBy(br.BlockTransform).Length-1)<1e-9?(double?)nd.Dimlfac:null;
-     EditTransform(e,br.BlockTransform,tr);
-     if(signed.HasValue&&e is Dimension d&&d.Dimlfac!=signed.Value){d.Dimlfac=signed.Value;d.RecomputeDimensionBlock(true);}
-     RepairEditableRaster(e,tr);output.Add(newid);
+    try{
+     foreach(ObjectId id in source){
+      ObjectId newid;if(!mapped.TryGetValue(id,out newid))throw new System.Exception("Block content clone failed: "+definition.Name);
+      var e=EditEntity(tr,newid,OpenMode.ForWrite);
+      if(e==null||!e.OwnerId.Equals(model.ObjectId))throw new System.Exception("Invalid editable block child");
+      InheritBlockStyle(e,br);
+      double? signed=nativeLayout&&e is Dimension nd&&Math.Abs(Vector3d.XAxis.TransformBy(br.BlockTransform).Length-1)<1e-9?(double?)nd.Dimlfac:null;
+      EditTransform(e,br.BlockTransform,tr);
+      if(signed.HasValue&&e is Dimension d&&d.Dimlfac!=signed.Value){d.Dimlfac=signed.Value;d.RecomputeDimensionBlock(true);}
+      RepairEditableRaster(e,tr);output.Add(newid);
+     }
+    }catch(Autodesk.AutoCAD.Runtime.Exception ex) when (ex.ErrorStatus==Autodesk.AutoCAD.Runtime.ErrorStatus.CannotScaleNonUniformly){
+     foreach(ObjectId clonedId in mapped.Values){
+      if(clonedId.IsNull||clonedId.IsErased)continue;
+      var ce=EditEntity(tr,clonedId,OpenMode.ForWrite);
+      if(ce!=null&&!ce.IsErased)ce.Erase();
+     }
+     nativeRetained=true;
+     return new List<ObjectId>();
     }
    }
    if(!br.IsWriteEnabled)br.UpgradeOpen();br.Erase();stats.Expanded++;
@@ -681,7 +703,25 @@ namespace CadSheetExport {
      if(relation!=1){KeepBoundaryNative(br,tr,stats);return;}
      stats.Kept++;stats.Order.Add(id);return;
     }
-    foreach(var child in ExpandEditBlock(db,tr,model,br,stats))EditPhysicalEntity(db,tr,model,child,boundary,stats,depth+1);
+    if(IsNonUniformScale(br)||br is MInsertBlock){
+     CheckUnclippedBlock(br,tr,new HashSet<ObjectId>(),0);
+     var btr=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
+     stats.NonUniformRetained++;
+     if(stats.Log!=null)stats.Log("EDITABLE NONUNIFORM BLOCK RETAINED | "+br.Handle+" | "+btr.Name+" | scale=("+DimNum(br.ScaleFactors.X)+","+DimNum(br.ScaleFactors.Y)+","+DimNum(br.ScaleFactors.Z)+")");
+     KeepBoundaryNative(br,tr,stats);
+     return;
+    }
+    bool nativeRetained;
+    var children=ExpandEditBlock(db,tr,model,br,stats,out nativeRetained);
+    if(nativeRetained){
+     CheckUnclippedBlock(br,tr,new HashSet<ObjectId>(),0);
+     var btr=(BlockTableRecord)tr.GetObject(br.BlockTableRecord,OpenMode.ForRead);
+     stats.NonUniformRetained++;
+     if(stats.Log!=null)stats.Log("EDITABLE NONUNIFORM BLOCK RETAINED | "+br.Handle+" | "+btr.Name+" | scale=("+DimNum(br.ScaleFactors.X)+","+DimNum(br.ScaleFactors.Y)+","+DimNum(br.ScaleFactors.Z)+") | fallback=CannotScaleNonUniformly");
+     KeepBoundaryNative(br,tr,stats);
+     return;
+    }
+    foreach(var child in children)EditPhysicalEntity(db,tr,model,child,boundary,stats,depth+1);
     return;
    }
    if(e is ProxyEntity||e is Viewport||e is Ole2Frame||e is UnderlayReference)
@@ -893,7 +933,7 @@ namespace CadSheetExport {
    var styleScales=new Dictionary<ObjectId,double>();
    using(var target=new Database(true,true)){
     for(int i=0;i<sheets.Count;i++){
-     var sheet=sheets[i];var stats=new EditStats{Sheet=sheet.Number,SheetScale=sheetScaleList[i]};
+     var sheet=sheets[i];var stats=new EditStats{Sheet=sheet.Number,SheetScale=sheetScaleList[i],Log=say};
      var sheetClock=System.Diagnostics.Stopwatch.StartNew();
      say("EDITABLE PROCESS "+(i+1)+"/"+sheets.Count+" | "+sheet.Number+" | scale=1:"+DimNum(sheetScaleList[i]));
      try{

@@ -1,4 +1,4 @@
-name: Build AP BIM Tools Full and CAD Export Standalone 2.7.28 RC
+name: Build AP BIM Tools Full and CAD Export Standalone 2.7.29 RC
 on:
   workflow_dispatch:
   push:
@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  AP_RELEASE_VERSION: '2.7.28'
+  AP_RELEASE_VERSION: '2.7.29'
   AP_PREVIOUS_VERSION: '2.7.24'
   AP_PREVIOUS_MSI_DIR: '${{ github.workspace }}/_previous_msi'
 jobs:
@@ -57,7 +57,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v6
         with:
-          name: AP-BIM-Tools-2.7.28-Installer-Test-Report
+          name: AP-BIM-Tools-2.7.29-Installer-Test-Report
           path: output/installer-tests/
           if-no-files-found: warn
           retention-days: 90
@@ -65,9 +65,9 @@ jobs:
       - name: Upload verified CAD Export Standalone installer only
         uses: actions/upload-artifact@v6
         with:
-          name: AP-CAD-Export-2.7.28-Standalone-RC
+          name: AP-CAD-Export-2.7.29-Standalone-RC
           path: |
-            output/AP-CAD-Export-2.7.28-Standalone-RC.msi
+            output/AP-CAD-Export-2.7.29-Standalone-RC.msi
             output/Standalone-2725-SHA256.txt
             output/Standalone-2725-Payload.csv
           if-no-files-found: error
@@ -76,10 +76,10 @@ jobs:
       - name: Upload verified combined download
         uses: actions/upload-artifact@v6
         with:
-          name: AP-BIM-Tools-2.7.28-RC-Multihost
+          name: AP-BIM-Tools-2.7.29-RC-Multihost
           path: |
-            output/AP-CAD-Export-2.7.28-Standalone-RC.msi
-            output/AP-BIM-Tools-2.7.28-Full-RC.msi
+            output/AP-CAD-Export-2.7.29-Standalone-RC.msi
+            output/AP-BIM-Tools-2.7.29-Full-RC.msi
             output/Standalone-2725-SHA256.txt
             output/Standalone-2725-Payload.csv
             output/Full-2725-SHA256.txt
