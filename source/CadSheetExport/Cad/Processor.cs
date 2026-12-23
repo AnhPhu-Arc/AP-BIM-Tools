@@ -64,7 +64,7 @@ namespace CadSheetExport {
    if(!j.DirectOutput&&!string.IsNullOrWhiteSpace(j.Output)&&!string.Equals(Path.GetDirectoryName(work),output,StringComparison.OrdinalIgnoreCase))throw new System.Exception("Invalid output root.");
    string runId="CSE_"+Guid.NewGuid().ToString("N").Substring(0,16);
    string stage=Directory.CreateDirectory(Path.Combine(work,"S")).FullName;
-   var success=new List<SheetItem>();DwgVersion v=Version(j.Version);var used=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var pack=new LinkPack(stage,v,Say);
+   var success=new List<SheetItem>();DwgVersion v=Version(j.Version);var used=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var pack=new LinkPack(stage,v,Say,Path.Combine(output,"Links"));
    var planned=(j.Combine||j.Model?new[]{Names.RequestedStem(j.CombinedName,".dwg")+".dwg"}:ok.Select(s=>Names.RequestedStem(s.FileName,".dwg")+".dwg").ToArray()).ToList();
    if(j.CreateDst&&!j.Model)planned.Add(Names.RequestedStem(j.SetName,".dst")+".dst");
    if(planned.Distinct(StringComparer.OrdinalIgnoreCase).Count()!=planned.Count)throw new System.Exception("Duplicate output filenames.");
@@ -80,7 +80,7 @@ namespace CadSheetExport {
    foreach(string n in planned)CheckDestination(n);
    bool combined=false,dstOk=false,complete=false;
    var published=new List<KeyValuePair<string,string>>();
-   string installedLinks=null;FileStream publishGate=null;
+   string installedLinks=null;FileStream publishGate=null;var installedLinkFiles=new List<string>();bool linksDirCreated=false;
    try{
     foreach(var s in ok){
      File.WriteAllText(Path.Combine(work,"phase.txt"),"PACK "+(success.Count+1)+"/"+ok.Count+" "+s.Number);Say("Kiểm tra "+s.Number);
@@ -124,11 +124,11 @@ namespace CadSheetExport {
     File.WriteAllText(Path.Combine(work,"publish.started"),DateTime.UtcNow.ToString("o"));
     File.WriteAllText(Path.Combine(work,"phase.txt"),"PUBLISH DWG / LINKS");
     Say("PUBLISH BEGIN");
-    string stagedLinks=Path.Combine(stage,"Links",runId);
+    string stagedLinks=Path.Combine(stage,"Links");
     if(Directory.Exists(stagedLinks)){
-     installedLinks=Path.Combine(output,"Links",runId);
-     if(Directory.Exists(installedLinks)){installedLinks=null;throw new System.Exception("Unexpected Links namespace collision.");}
-     Directory.CreateDirectory(installedLinks);CopyTree(stagedLinks,installedLinks);
+     installedLinks=Path.Combine(output,"Links");
+     if(!Directory.Exists(installedLinks)){Directory.CreateDirectory(installedLinks);linksDirCreated=true;}
+     InstallLinksDeduped(stagedLinks,installedLinks,installedLinkFiles,Say);
     }
     foreach(var group in success.GroupBy(x=>x.FinalDwg,StringComparer.OrdinalIgnoreCase)){
      string src=group.Key,name=j.Combine||j.Model?Names.RequestedStem(j.CombinedName,".dwg")+".dwg":Names.RequestedStem(group.First().FileName,".dwg")+".dwg",dest=Path.Combine(output,name);
@@ -181,7 +181,11 @@ namespace CadSheetExport {
       else throw new System.Exception("Rollback backup missing: "+pair.Key);
      }catch(System.Exception rollback){rollbackOk=false;Say("ROLLBACK ERROR: "+rollback+" | backup="+pair.Value);}
     }
-    if(rollbackOk&&installedLinks!=null&&Directory.Exists(installedLinks))try{Directory.Delete(installedLinks,true);}catch(System.Exception cleanup){Say("Links cleanup warning: "+cleanup.Message);}
+    if(rollbackOk&&installedLinks!=null){
+     // Remove only files this run created; never touch pre-existing Links content.
+     foreach(string lf in installedLinkFiles)try{if(File.Exists(lf))File.Delete(lf);}catch(System.Exception cleanup){Say("Links cleanup warning: "+cleanup.Message);}
+     try{if(linksDirCreated&&Directory.Exists(installedLinks)&&!Directory.EnumerateFileSystemEntries(installedLinks).Any())Directory.Delete(installedLinks);}catch(System.Exception cleanup){Say("Links cleanup warning: "+cleanup.Message);}
+    }
     File.WriteAllText(Path.Combine(work,"merge_error.txt"),ex.ToString());
     string first=ex.Message;string state="FAILED | Layout "+success.Count+"/"+j.Sheets.Count+" | "+first+" | Recovery: "+stage;
     File.WriteAllText(Path.Combine(work,"state.txt"),state);
@@ -197,6 +201,19 @@ namespace CadSheetExport {
   }
   static DwgVersion Version(string s){switch(s){case "R2007":return DwgVersion.AC1021;case "R2010":return DwgVersion.AC1024;case "R2013":return DwgVersion.AC1027;case "R2018":return DwgVersion.AC1032;default:throw new System.Exception("Không hỗ trợ version: "+s);}}
   static void CopyTree(string from,string to){foreach(var f in Directory.GetFiles(from))File.Copy(f,Path.Combine(to,Path.GetFileName(f)),false);foreach(var d in Directory.GetDirectories(from))CopyTree(d,Directory.CreateDirectory(Path.Combine(to,Path.GetFileName(d))).FullName);}
+  static void InstallLinksDeduped(string from,string to,List<string> installed,Action<string> say){
+   from=Path.GetFullPath(from).TrimEnd(Path.DirectorySeparatorChar);
+   foreach(var f in Directory.GetFiles(from,"*",SearchOption.AllDirectories)){
+    string rel=Path.GetFullPath(f).Substring(from.Length+1);
+    string dest=Path.Combine(to,rel);
+    Directory.CreateDirectory(Path.GetDirectoryName(dest));
+    if(File.Exists(dest)){
+     if(!string.Equals(LinkPack.ComputeSha256(f),LinkPack.ComputeSha256(dest),StringComparison.OrdinalIgnoreCase))throw new System.Exception("Links file collision with different content: "+dest);
+     say("LINK REUSE | "+rel);continue;
+    }
+    File.Copy(f,dest,false);installed.Add(dest);
+   }
+  }
   static Database Open(string p){
    p=Path.GetFullPath(p);
    var db=new Database(false,true);

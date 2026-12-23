@@ -95,6 +95,25 @@ namespace CadSheetExport {
      layoutTests.Add(new SheetItem{Number=name,Layout=name,FinalDwg=source});
     }
         Action<string> report=t=>File.AppendAllText(log,t+Environment.NewLine);
+    {
+     // Links dedup fixture: identical PNG in two source folders, plus same-name/different-content PNG.
+     string dedupRoot=Directory.CreateDirectory(Path.Combine(folder,"LinksDedup")).FullName;
+     byte[] png=Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP8z4AdMOEQH6QSAM1BAQ/oQeJvAAAAAElFTkSuQmCC");
+     byte[] other=png.Concat(new byte[]{0}).ToArray();
+     var dedupPack=new LinkPack(dedupRoot,DwgVersion.AC1032,report);
+     for(int i=0;i<3;i++){
+      string src=Directory.CreateDirectory(Path.Combine(dedupRoot,"src"+i)).FullName;
+      string dwg=Path.Combine(src,"D"+i+".dwg");
+      using(var ddb=new Database(true,true))ddb.SaveAs(dwg,DwgVersion.AC1032);
+      File.WriteAllBytes(Path.Combine(src,"logo.png"),i<2?png:other);
+      dedupPack.Publish(dwg,Path.Combine(dedupRoot,"DD"+i+".dwg"),"CSE_x"+i);
+     }
+     string linksDir=Path.Combine(dedupRoot,"Links");
+     var pngs=Directory.GetFiles(linksDir,"*.png",SearchOption.AllDirectories).Select(Path.GetFileName).OrderBy(x=>x).ToArray();
+     if(Directory.GetDirectories(linksDir).Length!=0||pngs.Length!=2||pngs[0]!="logo.png"||pngs[1]!="logo_2.png")
+      throw new System.Exception("Links dedup regression: "+string.Join(",",pngs)+" | subdirs="+Directory.GetDirectories(linksDir).Length);
+     report("PASS: Links dedup keeps identical PNG once and different-content same-name PNG as logo_2.png, no CSE_* subfolders.");
+    }
     if(mode=="A"||mode=="ALL"){
      string stageA=Directory.CreateDirectory(Path.Combine(folder,"SeparateA")).FullName;
      string aDwg=Path.Combine(stageA,"A.dwg");
