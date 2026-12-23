@@ -55,8 +55,9 @@ namespace CadSheetExport {
    string rawRoot=Path.GetFullPath(Path.Combine(work,"DWG"))+Path.DirectorySeparatorChar;
    if(j.Sheets==null||j.Sheets.Count==0)throw new System.Exception("Job không có Sheet.");
    if(j.Sheets.GroupBy(x=>x.Layout,StringComparer.OrdinalIgnoreCase).Any(g=>g.Count()>1))throw new System.Exception("Layout trùng trong job.");
-   var ok=j.Sheets.Where(s=>s.Status=="EXPORTED"&&File.Exists(s.Source)).ToList();
-   if(ok.Count!=j.Sheets.Count)throw new System.Exception("Thiếu DWG nguồn; không ghi đè hồ sơ hiện hữu.");
+   var ok=j.Sheets.Where(s=>s.Status=="EXPORTED"&&!string.IsNullOrWhiteSpace(s.Source)&&File.Exists(s.Source)).ToList();
+   if(!j.AllowPartialExport&&ok.Count!=j.Sheets.Count)throw new System.Exception("Thiếu DWG nguồn; không ghi đè hồ sơ hiện hữu.");
+   if(ok.Count==0)throw new System.Exception("Không có DWG nguồn hợp lệ để xử lý.");
    if(ok.Any(s=>!Path.GetFullPath(s.Source).StartsWith(rawRoot,StringComparison.OrdinalIgnoreCase)))throw new System.Exception("Job có đường dẫn ngoài thư mục DWG.");
    string output=string.IsNullOrWhiteSpace(j.Output)?Directory.CreateDirectory(Path.Combine(work,"RECOVER_"+Guid.NewGuid().ToString("N").Substring(0,6))).FullName:Path.GetFullPath(j.Output);
    if(!Directory.Exists(output))throw new System.Exception("Output directory missing.");
@@ -64,7 +65,7 @@ namespace CadSheetExport {
    string runId="CSE_"+Guid.NewGuid().ToString("N").Substring(0,16);
    string stage=Directory.CreateDirectory(Path.Combine(work,"S")).FullName;
    var success=new List<SheetItem>();DwgVersion v=Version(j.Version);var used=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var pack=new LinkPack(stage,v,Say);
-   var planned=(j.Combine||j.Model?new[]{Names.RequestedStem(j.CombinedName,".dwg")+".dwg"}:j.Sheets.Select(s=>Names.RequestedStem(s.FileName,".dwg")+".dwg").ToArray()).ToList();
+   var planned=(j.Combine||j.Model?new[]{Names.RequestedStem(j.CombinedName,".dwg")+".dwg"}:ok.Select(s=>Names.RequestedStem(s.FileName,".dwg")+".dwg").ToArray()).ToList();
    if(j.CreateDst&&!j.Model)planned.Add(Names.RequestedStem(j.SetName,".dst")+".dst");
    if(planned.Distinct(StringComparer.OrdinalIgnoreCase).Count()!=planned.Count)throw new System.Exception("Duplicate output filenames.");
    var approvals=new HashSet<string>(j.ApprovedOverwrite??new List<string>(),StringComparer.OrdinalIgnoreCase);
@@ -87,6 +88,7 @@ namespace CadSheetExport {
      if(!used.Add(stem))throw new System.Exception("Duplicate staged name: "+stem);
      string final=Path.Combine(stage,stem+".dwg");
      try{
+      if(!j.ExternalRefs)BindLocalXrefsIfNeeded(s.Source,v,Say,s.Number);
       Say("PACK SOURCE "+s.Number+" | "+s.Source+" -> "+final);pack.Publish(s.Source,final,Path.Combine(runId,"L"+(success.Count+1).ToString("D4")));
       Say("NORMALIZE "+s.Number+" | "+final);if(!j.Model&&j.Combine)s.FinalDwg=PrepareFastNativeABSheet(final,s.Layout,v,Say);else{s.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);if(!j.Model)PrepareEditableLayoutFile(s.FinalDwg,s.Layout,v,Say);}Say("CHECK LINKS "+s.Number);if(!j.Combine&&!j.Model)LinkPack.RefreshRaster(final,v,Say);LinkPack.Check(final);s.Status="LAYOUT_OK";success.Add(s);
      }catch(System.Exception ex){s.Status="LAYOUT_ERROR";s.Detail=ex.ToString();throw new System.Exception("Sheet "+s.Number+" | "+ex.Message,ex);}
@@ -206,6 +208,106 @@ namespace CadSheetExport {
   }
   static List<string> Layouts(Database db,bool contentOnly){using(var tr=db.TransactionManager.StartTransaction()){var dict=(DBDictionary)tr.GetObject(db.LayoutDictionaryId,OpenMode.ForRead);var names=new List<string>();foreach(DBDictionaryEntry e in dict){var l=(Layout)tr.GetObject(e.Value,OpenMode.ForRead);if(l.ModelType)continue;var b=(BlockTableRecord)tr.GetObject(l.BlockTableRecordId,OpenMode.ForRead);var vps=l.GetViewports();ObjectId overall=vps.Count>0?vps[0]:ObjectId.Null;bool content=false;foreach(ObjectId id in b){if(id==overall)continue;if(tr.GetObject(id,OpenMode.ForRead) is Viewport vp&&vp.Number==1)continue;content=true;break;}if(!contentOnly||content)names.Add(l.LayoutName);}return names;}}
   static void InDb(Database db,Action a){var old=HostApplicationServices.WorkingDatabase;try{HostApplicationServices.WorkingDatabase=db;a();}finally{HostApplicationServices.WorkingDatabase=old;}}
+  static string ResolveLocalXrefPath(string ownerDwgPath,string rawPath,string blockName,string sheetLabel){
+   if(string.IsNullOrWhiteSpace(rawPath))throw new System.Exception("Xref '"+blockName+"' trên Sheet "+sheetLabel+" có đường dẫn rỗng.");
+   string dir=Path.GetDirectoryName(Path.GetFullPath(ownerDwgPath));
+   string candidate=Path.GetFullPath(Path.IsPathRooted(rawPath)?rawPath:Path.Combine(dir,rawPath));
+   if(File.Exists(candidate))return candidate;
+   string sameFolder=Path.GetFullPath(Path.Combine(dir,Path.GetFileName(rawPath)));
+   if(File.Exists(sameFolder))return sameFolder;
+   throw new System.Exception("Không tìm thấy file Xref '"+blockName+"' ("+rawPath+") cho Sheet "+sheetLabel+" tại "+dir);
+  }
+  internal static int BindLocalXrefsIfNeeded(string dwgPath,DwgVersion version,Action<string> log,string sheetLabel=null){
+   if(log==null)log=_=>{};
+   string label=string.IsNullOrWhiteSpace(sheetLabel)?Path.GetFileNameWithoutExtension(dwgPath):sheetLabel;
+   return BindLocalXrefsRecursive(Path.GetFullPath(dwgPath),version,log,label,new HashSet<string>(StringComparer.OrdinalIgnoreCase),new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+  }
+  static int BindLocalXrefsRecursive(string dwgPath,DwgVersion version,Action<string> log,string label,HashSet<string> activeChain,HashSet<string> completed){
+   if(completed.Contains(dwgPath))return 0;
+   if(!activeChain.Add(dwgPath))throw new System.Exception("Phát hiện vòng lặp Xref trong "+dwgPath);
+   try{
+    var directXrefs=new List<KeyValuePair<string,string>>();
+    using(var scan=Open(dwgPath))using(var tr=scan.TransactionManager.StartTransaction()){
+     var bt=(BlockTable)tr.GetObject(scan.BlockTableId,OpenMode.ForRead);
+     foreach(ObjectId bid in bt){
+      var b=(BlockTableRecord)tr.GetObject(bid,OpenMode.ForRead);
+      if(b.IsDependent)continue;
+      if(b.IsFromExternalReference||b.IsFromOverlayReference)
+       directXrefs.Add(new KeyValuePair<string,string>(b.Name,b.PathName));
+     }
+    }
+    if(directXrefs.Count==0){completed.Add(dwgPath);return 0;}
+    var resolvedByBlock=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+    foreach(var kv in directXrefs){
+     resolvedByBlock[kv.Key]=ResolveLocalXrefPath(dwgPath,kv.Value,kv.Key,label);
+    }
+    int nestedBound=0;
+    foreach(string childPath in resolvedByBlock.Values.Distinct(StringComparer.OrdinalIgnoreCase)){
+     nestedBound+=BindLocalXrefsRecursive(childPath,version,log,label+"/"+Path.GetFileNameWithoutExtension(childPath),activeChain,completed);
+    }
+    string dir=Path.GetDirectoryName(dwgPath);
+    string temp=Path.Combine(dir,"XB"+Guid.NewGuid().ToString("N").Substring(0,8)+".dwg");
+    string prevCwd=Environment.CurrentDirectory;
+    try{
+     Environment.CurrentDirectory=dir;
+     using(var db=Open(dwgPath)){
+      InDb(db,()=>{
+       using(var tr=db.TransactionManager.StartTransaction()){
+        var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+        foreach(ObjectId bid in bt){
+         var b=(BlockTableRecord)tr.GetObject(bid,OpenMode.ForRead);
+         if(b.IsDependent||(!b.IsFromExternalReference&&!b.IsFromOverlayReference))continue;
+         string absPath;
+         if(!resolvedByBlock.TryGetValue(b.Name,out absPath))absPath=ResolveLocalXrefPath(dwgPath,b.PathName,b.Name,label);
+         b.UpgradeOpen();
+         b.PathName=absPath;
+         if(b.IsFromOverlayReference)b.IsFromOverlayReference=false;
+        }
+        tr.Commit();
+       }
+       db.ResolveXrefs(true,false);
+       var xrefIds=new ObjectIdCollection();
+       using(var tr=db.TransactionManager.StartTransaction()){
+        var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
+        foreach(ObjectId bid in bt){
+         var b=(BlockTableRecord)tr.GetObject(bid,OpenMode.ForRead);
+         if(b.IsDependent||(!b.IsFromExternalReference&&!b.IsFromOverlayReference))continue;
+         if(b.XrefStatus!=XrefStatus.Resolved)
+          throw new System.Exception("Xref '"+b.Name+"' không ở trạng thái Resolved ("+b.XrefStatus+") trên Sheet "+label);
+         xrefIds.Add(bid);
+        }
+       }
+       if(xrefIds.Count>0)db.BindXrefs(xrefIds,true);
+       db.SaveAs(temp,version);
+      });
+     }
+     using(var verify=Open(temp))using(var tr=verify.TransactionManager.StartTransaction()){
+      var bt=(BlockTable)tr.GetObject(verify.BlockTableId,OpenMode.ForRead);
+      var remaining=new List<string>();
+      foreach(ObjectId bid in bt){
+       var b=(BlockTableRecord)tr.GetObject(bid,OpenMode.ForRead);
+       if(!b.IsDependent&&(b.IsFromExternalReference||b.IsFromOverlayReference))remaining.Add(b.Name);
+      }
+      if(remaining.Count>0)
+       throw new System.Exception("Bind Xref chưa hoàn tất cho Sheet "+label+"; còn sót Xref: "+string.Join(", ",remaining));
+     }
+     File.SetAttributes(dwgPath,FileAttributes.Normal);
+     File.Replace(temp,dwgPath,null);
+    }catch(System.Exception ex){
+     log("XREF BIND ERROR | "+label+" | "+ex.Message);
+     throw;
+    }finally{
+     try{Environment.CurrentDirectory=prevCwd;}catch{}
+     if(File.Exists(temp)){try{File.Delete(temp);}catch{}}
+    }
+    int total=directXrefs.Count+nestedBound;
+    log("XREF BOUND | "+label+" | count="+directXrefs.Count+(nestedBound>0?" | nested="+nestedBound:""));
+    completed.Add(dwgPath);
+    return total;
+   }finally{
+    activeChain.Remove(dwgPath);
+   }
+  }
   static string Normalize(string path,string newName,DwgVersion version,Action<string> report=null,bool fitPlot=false){string temp=Path.Combine(Path.GetDirectoryName(path),"N"+Guid.NewGuid().ToString("N").Substring(0,8)+".dwg");try{using(var db=Open(path)){var paper=Layouts(db,true);if(paper.Count!=1)throw new System.Exception("Yêu cầu đúng một Layout có nội dung; tìm thấy "+paper.Count);string old=paper[0];InDb(db,()=>{var lm=LayoutManager.Current;if(!old.Equals(newName,StringComparison.OrdinalIgnoreCase)){if(Layouts(db,false).Contains(newName,StringComparer.OrdinalIgnoreCase))throw new System.Exception("Tên Layout đã tồn tại.");lm.RenameLayout(old,newName);}lm.CurrentLayout=newName;});if(fitPlot)InDb(db,()=>FitSheetPlot(db,newName,report));try{db.SaveAs(temp,version);}catch(System.Exception ex){throw new System.Exception("NORMALIZE SAVE: "+temp+" | "+ex.Message,ex);}}using(var check=Open(temp)){if(!Layouts(check,true).Contains(newName,StringComparer.OrdinalIgnoreCase))throw new System.Exception("Không xác nhận Layout đã đổi tên.");}File.Replace(temp,path,null);return path;}finally{if(File.Exists(temp))File.Delete(temp);}}
   sealed class LayerAndLayout {public ObjectId Layer; public ObjectId Layout; public List<ObjectId> Viewports; public List<ViewportSnapshot> ViewportStates; public int Entities;}
   static ObjectId MapViewportSymbol(Database src,ObjectId owner,ObjectId old,Dictionary<ObjectId,ObjectId> pairs){

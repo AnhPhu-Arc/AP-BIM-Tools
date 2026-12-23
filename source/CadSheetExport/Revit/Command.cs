@@ -212,24 +212,152 @@ namespace CadSheetExport {
   string Value(ViewSheet sh,string token){switch(token){case "Sheet Number":return sh.SheetNumber;case "Sheet Name":return sh.Name;case "Project":return doc.Title;case "Revision":return sh.get_Parameter(BuiltInParameter.SHEET_CURRENT_REVISION)?.AsString()??"";case "Revision Date":return sh.get_Parameter(BuiltInParameter.SHEET_CURRENT_REVISION_DATE)?.AsString()??"";case "Date":return sh.get_Parameter(BuiltInParameter.SHEET_ISSUE_DATE)?.AsString()??"";case "Export Date":return DateTime.Now.ToString("yyyyMMdd");}if(!token.StartsWith("P:",StringComparison.Ordinal))throw new Exception("Token không hợp lệ: "+token);var matches=sh.Parameters.Cast<Parameter>().Where(x=>x.Definition.Name==token.Substring(2)).ToList();if(matches.Count>1)throw new Exception("Trùng tên parameter: "+token+" trên "+sh.SheetNumber);var par=matches.FirstOrDefault();if(par==null||!par.HasValue)return "";return par.StorageType==StorageType.String?par.AsString()??"":par.AsValueString()??(par.StorageType==StorageType.Integer?par.AsInteger().ToString():par.StorageType==StorageType.Double?par.AsDouble().ToString(System.Globalization.CultureInfo.InvariantCulture):par.StorageType==StorageType.ElementId?doc.GetElement(par.AsElementId())?.Name??"":"");}
   string Render(ViewSheet sh,string pattern){string result=System.Text.RegularExpressions.Regex.Replace(pattern,@"<([^<>]+)>",m=>{var v=Value(sh,m.Groups[1].Value);return string.IsNullOrWhiteSpace(v)?"NA":v;});if(result.Contains("<")||result.Contains(">"))throw new Exception("Quy tắc tên có dấu <> không hợp lệ.");return Names.FileStem(result);}
   void PickParameter(){using(var f=new WF.Form{Text="Naming Rule - Sheet Parameters",Width=650,Height=450,StartPosition=WF.FormStartPosition.CenterParent}){var box=new WF.ListBox{Dock=WF.DockStyle.Top,Height=240};foreach(var n in new[]{"Sheet Number","Sheet Name","Project","Revision","Revision Date","Date","Export Date"})box.Items.Add(n);foreach(var n in current.SelectMany(sh=>sh.Parameters.Cast<Parameter>()).Select(x=>x.Definition.Name).Distinct().OrderBy(x=>x))box.Items.Add("P:"+n);var preview=new WF.TextBox{Dock=WF.DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=WF.ScrollBars.Vertical};var insert=new WF.Button{Dock=WF.DockStyle.Bottom,Text="Chèn parameter tại con trỏ"};var close=new WF.Button{Dock=WF.DockStyle.Bottom,Text="Đóng"};f.Controls.Add(preview);f.Controls.Add(box);f.Controls.Add(insert);f.Controls.Add(close);Action update=()=>{try{preview.Text=string.Join(Environment.NewLine,current.Where(sh=>selected.Contains(sh.Id)).Take(8).Select(sh=>Render(sh,rule.Text)+".dwg"));}catch(Exception ex){preview.Text=ex.Message;}};box.SelectedIndexChanged+=(s,e)=>update();insert.Click+=(s,e)=>{if(box.SelectedItem!=null){rule.SelectedText="<"+box.SelectedItem+">";update();}};close.Click+=(s,e)=>f.Close();update();f.ShowDialog(this);}}
-  void RunExport(){if(running)return;try{var chosen=current.Where(s=>selected.Contains(s.Id)).ToList();if(chosen.Count==0)throw new Exception("Chưa chọn bản vẽ.");if(!Directory.Exists(folder.Text))throw new Exception("Thư mục lưu không tồn tại.");if(string.IsNullOrWhiteSpace(rule.Text))throw new Exception("Thiếu quy tắc tên.");if(cadHost.SelectedIndex<0)throw new Exception("Chưa có AutoCAD worker. Kiểm tra AutoCAD đúng phiên bản và cài MSI được build cho phiên bản đó.");var pattern=rule.Text;
+  static void CleanExportTargetDirectory(string target){
+   Directory.CreateDirectory(target);
+   foreach(var f in Directory.GetFiles(target,"*",SearchOption.AllDirectories)){
+    try{File.SetAttributes(f,FileAttributes.Normal);}catch{}
+    File.Delete(f);
+   }
+   foreach(var d in Directory.GetDirectories(target,"*",SearchOption.TopDirectoryOnly)){
+    Directory.Delete(d,true);
+   }
+  }
+  static string InspectSheetViewports(Document doc,ViewSheet sh){
+   try{
+    var parts=new List<string>();
+    var vpIds=sh.GetAllViewports();
+    if(vpIds!=null&&vpIds.Count>0){
+     foreach(var vpId in vpIds){
+      var vp=doc.GetElement(vpId) as Viewport;
+      var v=vp==null?null:doc.GetElement(vp.ViewId) as View;
+      if(v!=null)parts.Add($"{v.ViewType}:{v.Name}(1:{v.Scale},{v.DisplayStyle})");
+     }
+    }
+    int schedulesOnSheet=new FilteredElementCollector(doc,sh.Id).OfClass(typeof(ScheduleSheetInstance)).GetElementCount();
+    if(schedulesOnSheet>0)parts.Add($"Schedules={schedulesOnSheet}");
+    return parts.Count==0?"(Không có Viewport)":string.Join("; ",parts);
+   }catch(Exception ex){
+    return "(Lỗi đọc Viewport: "+ex.Message+")";
+   }
+  }
+  sealed class ExportAttemptSpec {
+   public string Name;
+   public Action<DWGExportOptions> Configure;
+  }
+  static string ExportSingleSheetWithFallback(Document doc,ViewSheet sh,int index,string rawDir,DWGExportOptions baseOpt,bool isModelMode,out string usedStrategy,out string diagLog){
+   usedStrategy="PRIMARY";
+   string id=(index+1).ToString("D4");
+   string expectedStem="CSE_SOURCE_"+id;
+   string target=Path.Combine(rawDir,id);
+   var specs=new List<ExportAttemptSpec>{
+    new ExportAttemptSpec{Name="PRIMARY",Configure=_=>{}}
+   };
+   if(baseOpt.FileVersion!=ACADVersion.R2018&&baseOpt.MergedViews){
+    specs.Add(new ExportAttemptSpec{
+     Name="FALLBACK:R2018_MERGED",
+     Configure=o=>{o.FileVersion=ACADVersion.R2018;o.MergedViews=true;}
+    });
+   }
+   if(baseOpt.MergedViews||baseOpt.FileVersion!=ACADVersion.R2018){
+    specs.Add(new ExportAttemptSpec{
+     Name="FALLBACK:XREF_UNMERGED",
+     Configure=o=>{o.MergedViews=false;o.FileVersion=ACADVersion.R2018;}
+    });
+   }
+   specs.Add(new ExportAttemptSpec{
+    Name="FALLBACK:XREF_POLYMESH",
+    Configure=o=>{o.MergedViews=false;o.FileVersion=ACADVersion.R2018;o.ExportOfSolids=SolidGeometry.Polymesh;o.ExportingAreas=false;}
+   });
+   var failures=new List<string>();
+   foreach(var spec in specs){
+    try{
+     CleanExportTargetDirectory(target);
+     using(var attemptOpt=new DWGExportOptions(baseOpt)){
+      spec.Configure(attemptOpt);
+      if(isModelMode)attemptOpt.TargetUnit=ExportUnit.Millimeter;
+      bool ok=doc.Export(target,expectedStem+".dwg",new List<ElementId>{sh.Id},attemptOpt);
+      if(!ok)throw new InvalidOperationException("Revit doc.Export trả false.");
+      var dwgs=Directory.GetFiles(target,"*.dwg",SearchOption.TopDirectoryOnly);
+      var exact=dwgs.FirstOrDefault(p=>Path.GetFileNameWithoutExtension(p).Equals(expectedStem,StringComparison.OrdinalIgnoreCase));
+      if(exact==null&&attemptOpt.MergedViews&&dwgs.Length==1)exact=dwgs[0];
+      if(exact==null||new FileInfo(exact).Length==0)
+       throw new InvalidOperationException("Không tìm thấy DWG Sheet chính ("+expectedStem+".dwg) hoặc file rỗng (số file DWG sinh ra="+dwgs.Length+").");
+      usedStrategy=spec.Name;
+      diagLog=failures.Count==0
+       ?""
+       :$"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] FALLBACK RECOVERED | {sh.SheetNumber} - {sh.Name} | strategy={usedStrategy} | dwgsInTarget={dwgs.Length} | priorFailures={string.Join(" || ",failures)}";
+      return exact;
+     }
+    }catch(Exception ex){
+     failures.Add($"[{spec.Name}] {ex.GetType().Name}: {ex.Message}");
+    }
+   }
+   usedStrategy="FAILED_ALL";
+   string vpInfo=InspectSheetViewports(doc,sh);
+   diagLog=$"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] EXPORT FAILED ALL STRATEGIES | {sh.SheetNumber} - {sh.Name} (Id={sh.Id}){Environment.NewLine}" +
+           $"  Attempts: {string.Join(" || ",failures)}{Environment.NewLine}" +
+           $"  Viewports: {vpInfo}";
+   throw new InvalidOperationException(string.Join(" ; ",failures)+" | Viewports: "+vpInfo);
+  }
+  static string FormatFailedSheetsSummary(IList<SheetItem> failed,int maxLines){
+   var lines=failed.Take(maxLines).Select(s=>{
+    string reason=string.IsNullOrWhiteSpace(s.Detail)?"Không rõ lỗi":s.Detail;
+    if(reason.Length>180)reason=reason.Substring(0,180)+"...";
+    return $"• {s.Number} - {s.Title}: {reason}";
+   }).ToList();
+   if(failed.Count>maxLines)lines.Add($"... và {failed.Count-maxLines} Sheet khác.");
+   return string.Join(Environment.NewLine,lines);
+  }
+  void RunExport(){if(running)return;string work=null,jobPath=null,csvPath=null;Job job=null;try{var chosen=current.Where(s=>selected.Contains(s.Id)).ToList();if(chosen.Count==0)throw new Exception("Chưa chọn bản vẽ.");if(!Directory.Exists(folder.Text))throw new Exception("Thư mục lưu không tồn tại.");if(string.IsNullOrWhiteSpace(rule.Text))throw new Exception("Thiếu quy tắc tên.");if(cadHost.SelectedIndex<0)throw new Exception("Chưa có AutoCAD worker. Kiểm tra AutoCAD đúng phiên bản và cài MSI được build cho phiên bản đó.");var pattern=rule.Text;
    var used=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var layouts=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var names=chosen.Select(sh=>mode.SelectedIndex==0?Names.RequestedStem(Render(sh,pattern),".dwg"):Names.FileStem(sh.SheetNumber)).ToList();if(mode.SelectedIndex==0&&names.Distinct(StringComparer.OrdinalIgnoreCase).Count()!=names.Count)throw new Exception("Quy tắc đặt tên tạo DWG trùng nhau. Hãy chọn thêm tham số phân biệt Sheet.");
    var root=Path.GetFullPath(folder.Text);
-   string host=hosts[cadHost.SelectedIndex];string core=Path.Combine(Path.GetDirectoryName(host),"accoreconsole.exe");var work=Directory.CreateDirectory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CSE","J"+Guid.NewGuid().ToString("N").Substring(0,12))).FullName;var raw=Directory.CreateDirectory(Path.Combine(work,"DWG")).FullName;string jobPath=Path.Combine(work,"job.xml");
-   var job=new Job{DirectOutput=true,Silent=true,Output=root,Project=doc.Title,Version=version.Text,CombinedName=mode.SelectedIndex==0?"Combined":Names.RequestedStem(combined.Text,".dwg"),SetName=dst.Checked&&mode.SelectedIndex!=2?Names.RequestedStem(setName.Text,".dst"):"Sheet Set",Combine=mode.SelectedIndex==1,Model=mode.SelectedIndex==2,Columns=(int)columns.Value,Gap=(double)gap.Value,CreateDst=dst.Checked&&mode.SelectedIndex!=2,ExternalRefs=xref.Checked};if(job.Model)File.WriteAllText(Path.Combine(work,"model-gap-y.txt"),gapY.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));var planned=(job.Combine||job.Model?new[]{job.CombinedName+".dwg"}:names.Select(n=>n+".dwg").ToArray()).ToList();
+   string host=hosts[cadHost.SelectedIndex];string core=Path.Combine(Path.GetDirectoryName(host),"accoreconsole.exe");work=Directory.CreateDirectory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CSE","J"+Guid.NewGuid().ToString("N").Substring(0,12))).FullName;var raw=Directory.CreateDirectory(Path.Combine(work,"DWG")).FullName;jobPath=Path.Combine(work,"job.xml");csvPath=Path.Combine(work,"export_log.csv");string diagPath=Path.Combine(work,"revit_export_diag.log");
+   job=new Job{DirectOutput=true,Silent=true,Output=root,Project=doc.Title,Version=version.Text,CombinedName=mode.SelectedIndex==0?"Combined":Names.RequestedStem(combined.Text,".dwg"),SetName=dst.Checked&&mode.SelectedIndex!=2?Names.RequestedStem(setName.Text,".dst"):"Sheet Set",Combine=mode.SelectedIndex==1,Model=mode.SelectedIndex==2,Columns=(int)columns.Value,Gap=(double)gap.Value,CreateDst=dst.Checked&&mode.SelectedIndex!=2,ExternalRefs=xref.Checked};if(job.Model)File.WriteAllText(Path.Combine(work,"model-gap-y.txt"),gapY.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));var planned=(job.Combine||job.Model?new[]{job.CombinedName+".dwg"}:names.Select(n=>n+".dwg").ToArray()).ToList();
    if(job.CreateDst)planned.Add(job.SetName+".dst");
    var conflicts=planned.Where(n=>File.Exists(Path.Combine(root,n))).ToList();
    if(conflicts.Count>0){
     string details=string.Join("\n",conflicts.Take(25));if(conflicts.Count>25)details+="\n... +"+(conflicts.Count-25)+" file";
-    if(WF.MessageBox.Show("Các file sau đã tồn tại:\n"+details+"\n\nGhi đè đúng các file này sau khi xuất thành công?\nChọn Không để hủy; các file khác được giữ nguyên.","Xác nhận ghi đè",WF.MessageBoxButtons.YesNo,WF.MessageBoxIcon.Warning,WF.MessageBoxDefaultButton.Button2)!=WF.DialogResult.Yes){Directory.Delete(work,true);return;}
+    if(WF.MessageBox.Show("Các file sau đã tồn tại:\n"+details+"\n\nGhi đè đúng các file này sau khi xuất thành công?\nChọn Không để hủy; các file khác được giữ nguyên.","Xác nhận ghi đè",WF.MessageBoxButtons.YesNo,WF.MessageBoxIcon.Warning,WF.MessageBoxDefaultButton.Button2)!=WF.DialogResult.Yes){Directory.Delete(work,true);work=null;return;}
     foreach(string n in conflicts){using(var lockTest=new FileStream(Path.Combine(root,n),FileMode.Open,FileAccess.ReadWrite,FileShare.None)){}}
     job.ApprovedOverwrite=conflicts;
    }
    using(var opt=setup.SelectedIndex==0?new DWGExportOptions():DWGExportOptions.GetPredefinedOptions(doc,setup.Text)){if(opt==null)throw new Exception("Không đọc được cấu hình DWG.");opt.FileVersion=(ACADVersion)Enum.Parse(typeof(ACADVersion),version.Text);opt.MergedViews=!xref.Checked;if(job.Model)opt.TargetUnit=ExportUnit.Millimeter;else if(opt.TargetUnit==ExportUnit.Default)opt.TargetUnit=ResolveProjectExportUnit(doc);running=true;stop=false;foreach(var c in lockWhileExport)c.Enabled=false;export.Enabled=false;source.Enabled=setup.Enabled=version.Enabled=mode.Enabled=xref.Enabled=dst.Enabled=folder.Enabled=rule.Enabled=combined.Enabled=setName.Enabled=list.Enabled=cadHost.Enabled=columns.Enabled=gap.Enabled=gapY.Enabled=false;cancel.Text="Dừng sau Sheet này";progress.Maximum=chosen.Count;progress.Value=0;
-   for(int i=0;i<chosen.Count;i++){var sh=chosen[i];job.Sheets.Add(new SheetItem{Number=sh.SheetNumber,Title=sh.Name,FileName=names[i]+".dwg",Layout=Names.Unique(Names.Layout(sh.SheetNumber),layouts),Status="NOT_EXPORTED"});}job.Write(jobPath);
-   for(int i=0;i<chosen.Count;i++){var sh=chosen[i];var item=job.Sheets[i];if(stop){item.Status="CANCELLED";continue;}status.Text=$"{i+1}/{chosen.Count} - {sh.SheetNumber}";WF.Application.DoEvents();if(stop){item.Status="CANCELLED";continue;}try{string target=Directory.CreateDirectory(Path.Combine(raw,(i+1).ToString("D4"))).FullName;bool ok=doc.Export(target,"CSE_SOURCE_"+(i+1).ToString("D4")+".dwg",new List<ElementId>{sh.Id},opt);if(!ok)throw new Exception("Revit Export trả false.");var dwgs=Directory.GetFiles(target,"*.dwg");var exact=dwgs.FirstOrDefault(p=>Path.GetFileNameWithoutExtension(p).Equals("CSE_SOURCE_"+(i+1).ToString("D4"),StringComparison.OrdinalIgnoreCase));if(exact==null&&dwgs.Length==1)exact=dwgs[0];if(exact==null||new FileInfo(exact).Length==0)throw new Exception("Không xác định được DWG Sheet chính hoặc file rỗng.");item.Source=exact;item.Status="EXPORTED";}catch(Exception ex){item.Status="EXPORT_ERROR";item.Detail=ex.Message;}progress.Value=i+1;job.Write(jobPath);Names.Csv(Path.Combine(work,"export_log.csv"),job.Sheets);}}
-   job.Write(jobPath);Names.Csv(Path.Combine(work,"export_log.csv"),job.Sheets);int okCount=job.Sheets.Count(s=>s.Status=="EXPORTED");if(okCount==0||stop){status.Text="Đã dừng hoặc không có DWG thành công.";WF.MessageBox.Show(status.Text+"\nDữ liệu phục hồi: "+work);return;}
-   if(okCount!=job.Sheets.Count)throw new Exception("Một hoặc nhiều Sheet xuất DWG thất bại. Giữ nguyên hồ sơ cũ. Dữ liệu phục hồi: "+work);
+   for(int i=0;i<chosen.Count;i++){var sh=chosen[i];job.Sheets.Add(new SheetItem{Number=sh.SheetNumber,Title=sh.Name,FileName=names[i]+".dwg",Layout=Names.Unique(Names.Layout(sh.SheetNumber),layouts),Status="NOT_EXPORTED"});}job.Write(jobPath);Names.Csv(csvPath,job.Sheets);
+   for(int i=0;i<chosen.Count;i++){var sh=chosen[i];var item=job.Sheets[i];if(stop){item.Status="CANCELLED";continue;}status.Text=$"{i+1}/{chosen.Count} - {sh.SheetNumber}";WF.Application.DoEvents();if(stop){item.Status="CANCELLED";continue;}string usedStrategy="",diagEntry="";try{string exact=ExportSingleSheetWithFallback(doc,sh,i,raw,opt,job.Model,out usedStrategy,out diagEntry);item.Source=exact;item.Status="EXPORTED";item.ExportStrategy=usedStrategy;item.Detail=usedStrategy=="PRIMARY"?"":usedStrategy;if(!string.IsNullOrEmpty(diagEntry))File.AppendAllText(diagPath,diagEntry+Environment.NewLine,System.Text.Encoding.UTF8);}catch(Exception ex){item.Status="EXPORT_ERROR";item.ExportStrategy=string.IsNullOrEmpty(usedStrategy)?"FAILED_ALL":usedStrategy;item.Detail=ex.Message;string failBlock=string.IsNullOrEmpty(diagEntry)?($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] EXPORT ERROR | {sh.SheetNumber} - {sh.Name} | {ex.GetType().Name}: {ex.Message} | Viewports: {InspectSheetViewports(doc,sh)}"):diagEntry;File.AppendAllText(diagPath,failBlock+Environment.NewLine,System.Text.Encoding.UTF8);}progress.Value=i+1;job.Write(jobPath);Names.Csv(csvPath,job.Sheets);}}
+   job.Write(jobPath);Names.Csv(csvPath,job.Sheets);
+   int okCount=job.Sheets.Count(s=>s.Status=="EXPORTED");
+   var failedSheets=job.Sheets.Where(s=>s.Status=="EXPORT_ERROR").ToList();
+   if(stop){status.Text="Đã dừng theo yêu cầu người dùng.";WF.MessageBox.Show(this,status.Text+"\nBảng trạng thái: "+csvPath+"\nDữ liệu phục hồi: "+work,"Đã dừng xuất",WF.MessageBoxButtons.OK,WF.MessageBoxIcon.Information);return;}
+   if(okCount==0){
+    status.Text="Tất cả Sheet xuất DWG đều thất bại.";
+    string summary=FormatFailedSheetsSummary(failedSheets,15);
+    WF.MessageBox.Show(this,"Không có Sheet nào xuất DWG thành công (đã thử toàn bộ chuỗi Fallback). Giữ nguyên hồ sơ cũ."+Environment.NewLine+Environment.NewLine+summary+Environment.NewLine+Environment.NewLine+"Log chẩn đoán: "+diagPath+Environment.NewLine+"Bảng trạng thái: "+csvPath,"Xuất DWG thất bại",WF.MessageBoxButtons.OK,WF.MessageBoxIcon.Error);
+    return;
+   }
+   bool partialApproved=false;
+   if(okCount<job.Sheets.Count){
+    string summary=FormatFailedSheetsSummary(failedSheets,15);
+    var choice=WF.MessageBox.Show(this,
+     $"Có {failedSheets.Count}/{job.Sheets.Count} Sheet xuất DWG thất bại (đã thử toàn bộ chuỗi Fallback):"+Environment.NewLine+Environment.NewLine+
+     summary+Environment.NewLine+Environment.NewLine+
+     "Chi tiết chẩn đoán: "+diagPath+Environment.NewLine+
+     "Bảng trạng thái: "+csvPath+Environment.NewLine+Environment.NewLine+
+     $"Bạn có muốn TIẾP TỤC xử lý AutoCAD cho {okCount} Sheet đã xuất thành công không?"+Environment.NewLine+
+     $"• Chọn Yes: Tiếp tục xuất {okCount} Sheet thành công (bỏ qua Sheet lỗi, giữ nguyên log trong thư mục tạm)."+Environment.NewLine+
+     "• Chọn No: Dừng và giữ nguyên hồ sơ cũ.",
+     "Một số Sheet xuất DWG thất bại",
+     WF.MessageBoxButtons.YesNo,
+     WF.MessageBoxIcon.Warning,
+     WF.MessageBoxDefaultButton.Button2);
+    if(choice!=WF.DialogResult.Yes){
+     status.Text=$"Đã dừng ({failedSheets.Count}/{job.Sheets.Count} Sheet lỗi). Giữ nguyên hồ sơ cũ.";
+     return;
+    }
+    partialApproved=true;
+    job.AllowPartialExport=true;
+    job.Write(jobPath);
+    Names.Csv(csvPath,job.Sheets);
+   }
    status.Text=job.Model?"Đang gộp Model...":"Đang xử lý DWG nền, không mở giao diện AutoCAD...";cancel.Enabled=true;cancel.Text="Dừng xử lý CAD";
    var uiClock=System.Diagnostics.Stopwatch.StartNew();
    var uiUpdate=TimeSpan.FromSeconds(-2);
@@ -246,8 +374,8 @@ namespace CadSheetExport {
      string request=Path.Combine(work,"cancel.request");
      if(!File.Exists(request))File.WriteAllText(request,"USER_CANCEL");
     }
-   });status.Text=result;if(result.StartsWith("SUCCESS |",StringComparison.Ordinal)){SaveLastExport(root,chosen);ShowEditableBoundaryNotice(work);try{Directory.Delete(work,true);}catch(Exception){status.Text+=" | Không xóa được thư mục tạm: "+work;}ExportSuccessDialog.Show(this,status.Text,root);}else WF.MessageBox.Show(result+"\nDữ liệu phục hồi: "+work,"Xuất chưa hoàn tất");
-   }catch(Exception ex){WF.MessageBox.Show(ex.ToString(),"Lỗi xuất");}finally{running=false;foreach(var c in lockWhileExport)c.Enabled=true;export.Enabled=true;source.Enabled=setup.Enabled=version.Enabled=mode.Enabled=folder.Enabled=rule.Enabled=list.Enabled=cadHost.Enabled=true;ModeChanged();cancel.Enabled=true;cancel.Text="Đóng";}}
+   });status.Text=result;if(result.StartsWith("SUCCESS |",StringComparison.Ordinal)){SaveLastExport(root,chosen);ShowEditableBoundaryNotice(work);if(!partialApproved){try{Directory.Delete(work,true);}catch(Exception){status.Text+=" | Không xóa được thư mục tạm: "+work;}}else{status.Text+=" | Giữ log Sheet lỗi tại: "+work;}ExportSuccessDialog.Show(this,status.Text,root);}else WF.MessageBox.Show(result+"\nDữ liệu phục hồi: "+work,"Xuất chưa hoàn tất");
+   }catch(Exception ex){if(job!=null&&!string.IsNullOrEmpty(csvPath)){try{if(!string.IsNullOrEmpty(jobPath))job.Write(jobPath);Names.Csv(csvPath,job.Sheets);}catch{}}WF.MessageBox.Show(ex.ToString()+(string.IsNullOrEmpty(work)?"":"\nDữ liệu phục hồi: "+work),"Lỗi xuất");}finally{running=false;foreach(var c in lockWhileExport)c.Enabled=true;export.Enabled=true;source.Enabled=setup.Enabled=version.Enabled=mode.Enabled=folder.Enabled=rule.Enabled=list.Enabled=cadHost.Enabled=true;ModeChanged();cancel.Enabled=true;cancel.Text="Đóng";}}
   static ExportUnit ResolveProjectExportUnit(Document doc){
    try{
     var id=doc.GetUnits().GetFormatOptions(SpecTypeId.Length).GetUnitTypeId();

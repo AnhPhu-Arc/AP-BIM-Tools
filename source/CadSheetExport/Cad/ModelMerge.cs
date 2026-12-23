@@ -154,6 +154,66 @@ namespace CadSheetExport {
     MergeEditable(new List<SheetItem>{new SheetItem{Number="CLIP-RECOVERY",FinalDwg=damagedPath},new SheetItem{Number="CLIP-SECOND",FinalDwg=second}},mergedClips,DwgVersion.AC1032,2,10,report,probeFrames,probeEnvelopes,fixtureClips);using(var physicalFixture=new Database(true,true))EditableGeometryProbe(physicalFixture,report);
     report("PASS: native editable projection after deliberate loss of staged filter; merged DWG reopened.");
     {
+     string xrefDir=Directory.CreateDirectory(Path.Combine(folder,"XrefFallbackC")).FullName;
+     string childDwg=Path.Combine(xrefDir,"CSE_SOURCE_0099-View.dwg");
+     using(var cdb=new Database(true,true)){
+      using(var ctr=cdb.TransactionManager.StartTransaction()){
+       var cbt=(BlockTable)ctr.GetObject(cdb.BlockTableId,OpenMode.ForRead);
+       var cms=(BlockTableRecord)ctr.GetObject(cbt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+       var cline=new Line(new Point3d(5,10,0),new Point3d(55,75,0));
+       cms.AppendEntity(cline);ctr.AddNewlyCreatedDBObject(cline,true);ctr.Commit();
+      }
+      cdb.SaveAs(childDwg,DwgVersion.AC1032);
+     }
+     string hostDwg=Path.Combine(xrefDir,"CSE_SOURCE_0099.dwg");
+     string xrefLayout="TEST-XREF-C";
+     string prevDir=Environment.CurrentDirectory;
+     try{
+      Environment.CurrentDirectory=xrefDir;
+      using(var hdb=new Database(true,true)){
+       string oldLayout=Layouts(hdb,false).First();
+       InDb(hdb,()=>{var lm=LayoutManager.Current;lm.RenameLayout(oldLayout,xrefLayout);lm.CurrentLayout=xrefLayout;});
+       ObjectId xrefBtrId=ObjectId.Null;
+       InDb(hdb,()=>{xrefBtrId=hdb.AttachXref(Path.GetFileName(childDwg),"XREF_ELEV_01");});
+       using(var htr=hdb.TransactionManager.StartTransaction()){
+        var hbt=(BlockTable)htr.GetObject(hdb.BlockTableId,OpenMode.ForRead);
+        var hms=(BlockTableRecord)htr.GetObject(hbt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
+        var xbr=new BlockReference(Point3d.Origin,xrefBtrId);
+        hms.AppendEntity(xbr);htr.AddNewlyCreatedDBObject(xbr,true);
+        var hld=(DBDictionary)htr.GetObject(hdb.LayoutDictionaryId,OpenMode.ForRead);
+        var hl=(Layout)htr.GetObject(hld.GetAt(xrefLayout),OpenMode.ForRead);
+        var hpaper=(BlockTableRecord)htr.GetObject(hl.BlockTableRecordId,OpenMode.ForWrite);
+        var hoverall=hl.GetViewports();ObjectId hprimary=hoverall.Count>0?hoverall[0]:ObjectId.Null;
+        foreach(ObjectId pid in hpaper.Cast<ObjectId>().ToList()){
+         if(pid!=hprimary&&htr.GetObject(pid,OpenMode.ForRead) is Viewport pvp&&pvp.Number!=1){pvp.UpgradeOpen();pvp.Erase();}
+        }
+        var framePoly=new Polyline(4);
+        framePoly.AddVertexAt(0,new Point2d(10,10),0,0,0);
+        framePoly.AddVertexAt(1,new Point2d(180,10),0,0,0);
+        framePoly.AddVertexAt(2,new Point2d(180,100),0,0,0);
+        framePoly.AddVertexAt(3,new Point2d(10,100),0,0,0);
+        framePoly.Closed=true;
+        hpaper.AppendEntity(framePoly);htr.AddNewlyCreatedDBObject(framePoly,true);
+        var fvp=new Viewport();
+        hpaper.AppendEntity(fvp);htr.AddNewlyCreatedDBObject(fvp,true);
+        InDb(hdb,()=>{
+         fvp.CenterPoint=new Point3d(90,60,0);fvp.Width=80;fvp.Height=60;
+         fvp.ViewDirection=Vector3d.ZAxis;fvp.ViewTarget=Point3d.Origin;
+         fvp.ViewCenter=new Point2d(25,35);fvp.ViewHeight=100;fvp.TwistAngle=0;
+         fvp.PerspectiveOn=false;fvp.FrontClipOn=false;fvp.BackClipOn=false;fvp.NonRectClipOn=false;fvp.On=true;
+        });
+        htr.Commit();
+       }
+       hdb.SaveAs(hostDwg,DwgVersion.AC1032);
+      }
+     }finally{try{Environment.CurrentDirectory=prevDir;}catch{}}
+     int boundCount=BindLocalXrefsIfNeeded(hostDwg,DwgVersion.AC1032,report,"PROBE-XREF-C");
+     if(boundCount!=1)throw new System.Exception("Expected 1 bound Xref in Mode C probe; got "+boundCount);
+     string flatXref=Path.Combine(xrefDir,"Fxref.dwg");
+     FlattenProjected(hostDwg,xrefLayout,flatXref,DwgVersion.AC1032,report);
+     ValidateFlattened(flatXref,"PROBE-XREF-C");
+     LinkPack.Check(flatXref);
+     report("PASS: Mode C Xref fallback fixture bound and projected without leftover external references.");
     }
     }if(mode=="B"||mode=="ALL"){report("PREFLIGHT: mixed layout merge");string mixed=Path.Combine(folder,"Lmixed.dwg");
     Merge(layoutTests,mixed,DwgVersion.AC1032,report);
@@ -537,6 +597,10 @@ namespace CadSheetExport {
   static void InspectSourceLayouts(Job job,string work){
    string log=Path.Combine(work,"layout_inventory.log");
    foreach(var s in job.Sheets){
+    if(job.AllowPartialExport&&(s.Status!="EXPORTED"||string.IsNullOrWhiteSpace(s.Source)||!File.Exists(s.Source))){
+     File.AppendAllText(log,s.Number+" | SKIPPED ("+s.Status+")"+Environment.NewLine);
+     continue;
+    }
     try{
      using(var db=Open(s.Source))using(var tr=db.TransactionManager.StartTransaction()){
       var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);
