@@ -2,7 +2,7 @@ $ErrorActionPreference='Stop'
 $root=Join-Path (Get-Location).Path 'source\AP.BimTools.Structure'
 $dest=Join-Path $root 'BeamV28'
 New-Item -ItemType Directory -Force $dest | Out-Null
-Copy-Item -LiteralPath '.\beam-v28\BeamRules.cs','.\beam-v28\BeamPlanCommand.cs' -Destination $dest -Force
+Copy-Item -LiteralPath '.\beam-v28\BeamTcvn5574.cs','.\beam-v28\BeamRules.cs','.\beam-v28\BeamRebarBuilder.cs','.\beam-v28\BeamPlanCommand.cs' -Destination $dest -Force
 $app='.\source\AP.BimTools\Application.cs'
 $utf8=New-Object System.Text.UTF8Encoding($true,$true)
 $src=[IO.File]::ReadAllText((Resolve-Path $app),$utf8)
