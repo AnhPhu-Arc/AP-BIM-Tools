@@ -12,8 +12,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.110'
       - name: Extract AP-BIM Tools source bundle
@@ -90,7 +90,7 @@ jobs:
           & '.\.ci\v268-build-qualification.ps1'
 
       - name: Upload qualification artifact (NOT production release)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AP-BIM-Tools-2.6.8-QUALIFICATION-NOT-FINAL-CAD2021
           path: |
@@ -106,7 +106,7 @@ jobs:
           & '.\.ci\v268-build-standalone.ps1'
 
       - name: Upload standalone MSI and verification files
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AP-CAD-Export-2.6.8-Standalone
           path: |
@@ -125,7 +125,7 @@ jobs:
 
       - name: Upload compatibility report (not a release)
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AP-CAD-Export-Multihost-Compile-Report
           path: |
@@ -144,7 +144,7 @@ jobs:
         run: '& ".\.ci\v270-build-full.ps1"'
 
       - name: Upload verified candidate installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AP-BIM-Tools-2.7.0-RC-Multihost
           path: |
