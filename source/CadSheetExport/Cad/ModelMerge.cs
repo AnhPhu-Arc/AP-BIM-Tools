@@ -174,7 +174,7 @@ namespace CadSheetExport {
        string oldLayout=Layouts(hdb,false).First();
        InDb(hdb,()=>{var lm=LayoutManager.Current;lm.RenameLayout(oldLayout,xrefLayout);lm.CurrentLayout=xrefLayout;});
        ObjectId xrefBtrId=ObjectId.Null;
-       InDb(hdb,()=>{xrefBtrId=hdb.AttachXref(Path.GetFileName(childDwg),"XREF_ELEV_01");});
+       InDb(hdb,()=>{xrefBtrId=hdb.AttachXref(childDwg,"XREF_ELEV_01");});
        using(var htr=hdb.TransactionManager.StartTransaction()){
         var hbt=(BlockTable)htr.GetObject(hdb.BlockTableId,OpenMode.ForRead);
         var hms=(BlockTableRecord)htr.GetObject(hbt[BlockTableRecord.ModelSpace],OpenMode.ForWrite);
