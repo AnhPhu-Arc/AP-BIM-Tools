@@ -122,7 +122,17 @@ namespace CadSheetExport {
      if(found!=count)throw new System.Exception("Raster fixture count mismatch: "+found+" / "+count);
     }
    }
-   public void Publish(string source,string final,string stem){var map=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);string links=Path.Combine(root,"Links");source=Path.GetFullPath(source);map[source]=final;try{CopyDwg(source,final,links,map);foreach(var f in Directory.GetFiles(Path.GetDirectoryName(source),"*",SearchOption.AllDirectories)){if(map.ContainsKey(Path.GetFullPath(f)))continue;string ext=Path.GetExtension(f).ToLowerInvariant();if(new[]{".png",".jpg",".jpeg",".bmp",".tif",".tiff",".gif",".xlsx",".xls",".xlsm",".csv",".pdf",".dwf",".dgn",".pc3",".ctb",".stb"}.Contains(ext))CopyAsset(f,links,map);} }catch{if(File.Exists(final))File.Delete(final);throw;}}
+   public void Publish(string source,string final,string stem){bool hasLinks,unexpectedXref;Publish(source,final,stem,out hasLinks,false,out unexpectedXref);}
+   public void Publish(string source,string final,string stem,out bool hasExternalLinks){bool unexpectedXref;Publish(source,final,stem,out hasExternalLinks,false,out unexpectedXref);}
+   public void Publish(string source,string final,string stem,out bool hasExternalLinks,bool abortOnXref,out bool foundUnexpectedXref){
+    hasExternalLinks=false;foundUnexpectedXref=false;
+    var map=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);string links=Path.Combine(root,"Links");source=Path.GetFullPath(source);map[source]=final;
+    try{
+     CopyDwg(source,final,links,map,out hasExternalLinks,abortOnXref,out foundUnexpectedXref);
+     if(foundUnexpectedXref)return;
+     foreach(var f in Directory.GetFiles(Path.GetDirectoryName(source),"*",SearchOption.AllDirectories)){if(map.ContainsKey(Path.GetFullPath(f)))continue;string ext=Path.GetExtension(f).ToLowerInvariant();if(new[]{".png",".jpg",".jpeg",".bmp",".tif",".tiff",".gif",".xlsx",".xls",".xlsm",".csv",".pdf",".dwf",".dgn",".pc3",".ctb",".stb"}.Contains(ext)){CopyAsset(f,links,map);hasExternalLinks=true;}}
+    }catch{if(File.Exists(final))File.Delete(final);throw;}
+   }
    string Allocate(string source,string links,Dictionary<string,string> map){
     source=Path.GetFullPath(source);if(map.TryGetValue(source,out var found))return found;
     Directory.CreateDirectory(links);
@@ -140,13 +150,42 @@ namespace CadSheetExport {
     usedDestPaths.Add(dest);hashMap[hash]=dest;map[source]=dest;return dest;
    }
    string CopyAsset(string source,string links,Dictionary<string,string> map){if(map.TryGetValue(Path.GetFullPath(source),out var existing))return existing;string dest=Allocate(source,links,map);if(!File.Exists(dest))File.Copy(source,dest,false);return dest;}
-   string Link(string owner,string final,string reference,string links,Dictionary<string,string> map,bool dwg=false){string source=Resolve(owner,reference);string dest;if(!map.TryGetValue(source,out dest)){if(dwg){dest=Allocate(source,links,map);if(!File.Exists(dest))CopyDwg(source,dest,links,map);}else dest=CopyAsset(source,links,map);}string rel=Relative(Path.GetDirectoryName(final),dest);say("LINK "+reference+" -> "+rel);return rel;}
-   void CopyDwg(string source,string final,string links,Dictionary<string,string> map){Directory.CreateDirectory(Path.GetDirectoryName(final));string temp=Path.Combine(Path.GetDirectoryName(final),"P"+Guid.NewGuid().ToString("N").Substring(0,8)+".dwg");string step="COPY STAGING INPUT";string input=Path.Combine(Path.GetDirectoryName(final),"I"+Guid.NewGuid().ToString("N").Substring(0,8)+".dwg");try{File.Copy(source,input,false);File.SetAttributes(input,FileAttributes.Normal);step="READ STAGING INPUT";say("PACK READ "+input+" (source "+source+")");using(var db=Open(input)){InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);var images=new HashSet<ObjectId>();var underlays=new HashSet<ObjectId>();foreach(ObjectId bid in bt){var b=(BlockTableRecord)tr.GetObject(bid,OpenMode.ForRead);if(b.IsDependent)continue;if(b.IsFromExternalReference||b.IsFromOverlayReference){string rel=Link(source,final,b.PathName,links,map,true);b.UpgradeOpen();b.PathName=rel;continue;}foreach(ObjectId eid in b){var obj=tr.GetObject(eid,OpenMode.ForRead);if(obj is RasterImage image)images.Add(image.ImageDefId);if(obj is UnderlayReference underlay)underlays.Add(underlay.DefinitionId);}}
-    foreach(var id in images){if(id.IsNull)throw new System.Exception("Missing raster definition");var def=(RasterImageDef)tr.GetObject(id,OpenMode.ForWrite);string rel=Link(source,final,def.SourceFileName,links,map);string packed=Path.GetFullPath(Path.Combine(Path.GetDirectoryName(final),rel));SetRasterDefinition(def,final,packed);}
-    foreach(var id in underlays){var def=(UnderlayDefinition)tr.GetObject(id,OpenMode.ForWrite);var prop=def.GetType().GetProperty("SourceFileName");if(prop==null||!prop.CanWrite)throw new System.Exception("Underlay path not writable: "+def.SourceFileName);prop.SetValue(def,Link(source,final,def.SourceFileName,links,map));}
-    // Excel links are stored in the named-object dictionary. Preserve the sheet/range suffix.
-    var nod=(DBDictionary)tr.GetObject(db.NamedObjectsDictionaryId,OpenMode.ForRead);if(nod.Contains("ACAD_DATALINK")){var dict=(DBDictionary)tr.GetObject(nod.GetAt("ACAD_DATALINK"),OpenMode.ForRead);foreach(DBDictionaryEntry entry in dict){var obj=tr.GetObject(entry.Value,OpenMode.ForWrite);var prop=obj.GetType().GetProperty("ConnectionString");if(prop==null||!prop.CanWrite)throw new System.Exception("Unsupported data link: "+entry.Key);string connection=(string)prop.GetValue(obj);var m=Regex.Match(connection??"",@"^(?<path>.+?\.(?:xlsx|xlsm|xls|xlsb|csv))(?<suffix>.*)$",RegexOptions.IgnoreCase);if(!m.Success)throw new System.Exception("Unsupported Excel connection: "+connection);prop.SetValue(obj,Link(source,final,m.Groups["path"].Value.Trim('"'),links,map)+m.Groups["suffix"].Value);}}
-    tr.Commit();}});step="SAVE STAGED";say("PACK SAVE "+temp);db.SaveAs(temp,version);}step="MOVE STAGED";File.Move(temp,final);}catch(System.Exception ex){throw new System.Exception(step+" | "+source+" -> "+final+" | "+ex.Message,ex);}finally{if(File.Exists(temp))File.Delete(temp);if(File.Exists(input))File.Delete(input);}if(!File.Exists(final)||new FileInfo(final).Length==0)throw new System.Exception("Failed to save "+final);}
+   string Link(string owner,string final,string reference,string links,Dictionary<string,string> map,bool dwg=false){string source=Resolve(owner,reference);string dest;if(!map.TryGetValue(source,out dest)){if(dwg){dest=Allocate(source,links,map);if(!File.Exists(dest)){bool childLinks,childXref;CopyDwg(source,dest,links,map,out childLinks,false,out childXref);}}else dest=CopyAsset(source,links,map);}string rel=Relative(Path.GetDirectoryName(final),dest);say("LINK "+reference+" -> "+rel);return rel;}
+   void CopyDwg(string source,string final,string links,Dictionary<string,string> map,out bool modified,bool abortOnXref,out bool foundUnexpectedXref){
+    modified=false;foundUnexpectedXref=false;
+    Directory.CreateDirectory(Path.GetDirectoryName(final));string temp=Path.Combine(Path.GetDirectoryName(final),"P"+Guid.NewGuid().ToString("N").Substring(0,8)+".dwg");string step="COPY STAGING INPUT";string input=Path.Combine(Path.GetDirectoryName(final),"I"+Guid.NewGuid().ToString("N").Substring(0,8)+".dwg");
+    try{
+     File.Copy(source,input,false);File.SetAttributes(input,FileAttributes.Normal);
+     step="READ STAGING INPUT";say("PACK READ "+input+" (source "+source+")");
+     bool hasChanges=false,hitXref=false;
+     using(var db=Open(input)){
+      InDb(db,()=>{using(var tr=db.TransactionManager.StartTransaction()){
+       var bt=(BlockTable)tr.GetObject(db.BlockTableId,OpenMode.ForRead);var images=new HashSet<ObjectId>();var underlays=new HashSet<ObjectId>();
+       foreach(ObjectId bid in bt){
+        var b=(BlockTableRecord)tr.GetObject(bid,OpenMode.ForRead);if(b.IsDependent)continue;
+        if(b.IsFromExternalReference||b.IsFromOverlayReference){
+         if(abortOnXref){hitXref=true;return;}
+         string rel=Link(source,final,b.PathName,links,map,true);b.UpgradeOpen();b.PathName=rel;hasChanges=true;continue;
+        }
+        foreach(ObjectId eid in b){var obj=tr.GetObject(eid,OpenMode.ForRead);if(obj is RasterImage image)images.Add(image.ImageDefId);if(obj is UnderlayReference underlay)underlays.Add(underlay.DefinitionId);}
+       }
+       foreach(var id in images){if(id.IsNull)throw new System.Exception("Missing raster definition");var def=(RasterImageDef)tr.GetObject(id,OpenMode.ForWrite);string rel=Link(source,final,def.SourceFileName,links,map);string packed=Path.GetFullPath(Path.Combine(Path.GetDirectoryName(final),rel));SetRasterDefinition(def,final,packed);hasChanges=true;}
+       foreach(var id in underlays){var def=(UnderlayDefinition)tr.GetObject(id,OpenMode.ForWrite);var prop=def.GetType().GetProperty("SourceFileName");if(prop==null||!prop.CanWrite)throw new System.Exception("Underlay path not writable: "+def.SourceFileName);prop.SetValue(def,Link(source,final,def.SourceFileName,links,map));hasChanges=true;}
+       // Excel links are stored in the named-object dictionary. Preserve the sheet/range suffix.
+       var nod=(DBDictionary)tr.GetObject(db.NamedObjectsDictionaryId,OpenMode.ForRead);
+       if(nod.Contains("ACAD_DATALINK")){var dict=(DBDictionary)tr.GetObject(nod.GetAt("ACAD_DATALINK"),OpenMode.ForRead);foreach(DBDictionaryEntry entry in dict){var obj=tr.GetObject(entry.Value,OpenMode.ForWrite);var prop=obj.GetType().GetProperty("ConnectionString");if(prop==null||!prop.CanWrite)throw new System.Exception("Unsupported data link: "+entry.Key);string connection=(string)prop.GetValue(obj);var m=Regex.Match(connection??"",@"^(?<path>.+?\.(?:xlsx|xlsm|xls|xlsb|csv))(?<suffix>.*)$",RegexOptions.IgnoreCase);if(!m.Success)throw new System.Exception("Unsupported Excel connection: "+connection);prop.SetValue(obj,Link(source,final,m.Groups["path"].Value.Trim('"'),links,map)+m.Groups["suffix"].Value);hasChanges=true;}}
+       if(hasChanges)tr.Commit();
+      }});
+      if(hitXref){foundUnexpectedXref=true;return;}
+      if(hasChanges){step="SAVE STAGED";say("PACK SAVE "+temp);db.SaveAs(temp,version);}
+     }
+     modified=hasChanges;
+     if(hasChanges){step="MOVE STAGED";File.Move(temp,final);}
+     else{step="FAST-COPY STAGED";say("PACK FAST-COPY (0 links) "+final);File.Move(input,final);}
+    }catch(System.Exception ex){throw new System.Exception(step+" | "+source+" -> "+final+" | "+ex.Message,ex);}
+    finally{if(File.Exists(temp))File.Delete(temp);if(File.Exists(input))File.Delete(input);}
+    if(!foundUnexpectedXref&&(!File.Exists(final)||new FileInfo(final).Length==0))throw new System.Exception("Failed to save "+final);
+   }
   }
  }
 }

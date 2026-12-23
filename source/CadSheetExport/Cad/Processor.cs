@@ -88,9 +88,25 @@ namespace CadSheetExport {
      if(!used.Add(stem))throw new System.Exception("Duplicate staged name: "+stem);
      string final=Path.Combine(stage,stem+".dwg");
      try{
-      if(!j.ExternalRefs)BindLocalXrefsIfNeeded(s.Source,v,Say,s.Number);
-      Say("PACK SOURCE "+s.Number+" | "+s.Source+" -> "+final);pack.Publish(s.Source,final,Path.Combine(runId,"L"+(success.Count+1).ToString("D4")));
-      Say("NORMALIZE "+s.Number+" | "+final);if(!j.Model&&j.Combine)s.FinalDwg=PrepareFastNativeABSheet(final,s.Layout,v,Say);else{s.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);if(!j.Model)PrepareEditableLayoutFile(s.FinalDwg,s.Layout,v,Say);}Say("CHECK LINKS "+s.Number);if(!j.Combine&&!j.Model)LinkPack.RefreshRaster(final,v,Say);LinkPack.Check(final);s.Status="LAYOUT_OK";success.Add(s);
+      bool strategyKnownMerged=!string.IsNullOrWhiteSpace(s.ExportStrategy)&&s.ExportStrategy.IndexOf("XREF",StringComparison.OrdinalIgnoreCase)<0;
+      if(!j.ExternalRefs){
+       if(strategyKnownMerged)Say("XREF SKIP (MERGED) | "+s.Number);
+       else BindLocalXrefsIfNeeded(s.Source,v,Say,s.Number);
+      }
+      Say("PACK SOURCE "+s.Number+" | "+s.Source+" -> "+final);
+      string linkStem=Path.Combine(runId,"L"+(success.Count+1).ToString("D4"));
+      bool hasExternalLinks,unexpectedXref;
+      pack.Publish(s.Source,final,linkStem,out hasExternalLinks,!j.ExternalRefs&&strategyKnownMerged,out unexpectedXref);
+      if(unexpectedXref){
+       Say("XREF UNEXPECTED IN MERGED SHEET | "+s.Number+" | binding fallback");
+       BindLocalXrefsIfNeeded(s.Source,v,Say,s.Number);
+       pack.Publish(s.Source,final,linkStem,out hasExternalLinks);
+      }
+      Say("NORMALIZE "+s.Number+" | "+final);if(!j.Model&&j.Combine)s.FinalDwg=PrepareFastNativeABSheet(final,s.Layout,v,Say);else{s.FinalDwg=Normalize(final,s.Layout,v,Say,!j.Model);if(!j.Model)PrepareEditableLayoutFile(s.FinalDwg,s.Layout,v,Say);}
+      if(hasExternalLinks){
+       Say("CHECK LINKS "+s.Number);if(!j.Combine&&!j.Model)LinkPack.RefreshRaster(final,v,Say);LinkPack.Check(final);
+      }
+      s.Status="LAYOUT_OK";success.Add(s);
      }catch(System.Exception ex){s.Status="LAYOUT_ERROR";s.Detail=ex.ToString();throw new System.Exception("Sheet "+s.Number+" | "+ex.Message,ex);}
     }
     if(j.Combine||j.Model){
